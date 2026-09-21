@@ -68,7 +68,8 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             assert!(stderr.contains("training execution is not implemented"));
             assert!(!stderr.contains("do-not-send"));
             assert!(!temp.path().join("must-not-start-training").exists());
-            assert!(!temp.path().join("logs").exists());
+            assert!(temp.path().join("logs/tool/watcher.jsonl").is_file());
+            assert!(!temp.path().join("logs/training").exists());
         }
     }
 
@@ -137,7 +138,8 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             reader.read_to_string(&mut remaining).unwrap();
             assert_eq!(child.wait().unwrap().code(), Some(code));
             assert!(remaining.contains("cancelled while waiting"), "{remaining}");
-            assert!(!temp.path().join("logs").exists());
+            assert!(temp.path().join("logs/tool/watcher.jsonl").is_file());
+            assert!(!temp.path().join("logs/training").exists());
         }
     }
 }

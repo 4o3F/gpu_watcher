@@ -3,6 +3,7 @@ use gpu_watcher::{
     cli::Cli,
     config::Config,
     gpu::{NvmlSource, PollStatus},
+    logging::Logging,
     outcome::{CancelSignal, RunOutcome},
     wait::{WaitResult, wait_for_gpus},
 };
@@ -22,37 +23,65 @@ fn main() -> ExitCode {
             return RunOutcome::ConfigurationError.exit_code().into();
         }
     };
+    let logging = match Logging::start(&config.logging, &cli.task_name()) {
+        Ok(logging) => logging,
+        Err(error) => {
+            eprintln!("gpu-watcher: {error}");
+            return RunOutcome::ToolError.exit_code().into();
+        }
+    };
+    if let Err(error) = tracing::dispatcher::set_global_default(logging.dispatch().clone()) {
+        eprintln!("gpu-watcher: cannot install tracing: {error}");
+        return finish_logging(logging, RunOutcome::ToolError);
+    }
+    let run_span = logging.span().clone();
+    let _entered = run_span.enter();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("gpu-watcher: cannot initialize runtime: {error}");
-            return RunOutcome::ToolError.exit_code().into();
+            tracing::error!(event = "runtime_failed", error = %error, "cannot initialize runtime");
+            return finish_logging(logging, RunOutcome::ToolError);
         }
     };
-    let outcome = runtime.block_on(monitor(config));
+    let outcome = runtime.block_on(monitor(config, &logging));
     // NVML C calls cannot be interrupted. A timed-out/cancelled read must not make
     // runtime shutdown wait indefinitely for a detached blocking driver job.
     runtime.shutdown_timeout(Duration::ZERO);
+    tracing::info!(
+        event = "watcher_finished",
+        outcome = outcome.kind(),
+        exit_code = outcome.exit_code(),
+        "GPU watcher finished"
+    );
+    finish_logging(logging, outcome)
+}
+
+fn finish_logging(logging: Logging, outcome: RunOutcome) -> ExitCode {
+    if let Err(error) = logging.shutdown() {
+        // The failed logger cannot report its own IO failure reliably.
+        eprintln!("gpu-watcher: logging failed: {error}");
+        return RunOutcome::ToolError.exit_code().into();
+    }
     outcome.exit_code().into()
 }
 
-async fn monitor(config: Config) -> RunOutcome {
+async fn monitor(config: Config, logging: &Logging) -> RunOutcome {
     let (mut interrupt, mut terminate) = match (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
     ) {
         (Ok(interrupt), Ok(terminate)) => (interrupt, terminate),
         (Err(error), _) | (_, Err(error)) => {
-            eprintln!("gpu-watcher: cannot install signal handlers: {error}");
+            tracing::error!(event = "signal_setup_failed", error = %error, "cannot install signal handlers");
             return RunOutcome::ToolError;
         }
     };
-    eprintln!(
-        "gpu-watcher: configuration validated; P2 monitors GPUs only; \
-         training, persistent logs and Bark are not implemented yet"
+    tracing::info!(
+        event = "watcher_started",
+        "configuration validated; P3 monitors GPUs and saves tool logs; training and Bark are not implemented yet"
     );
     let cancelled = async {
         tokio::select! {
@@ -63,49 +92,64 @@ async fn monitor(config: Config) -> RunOutcome {
     };
     let mut previous: Option<PollStatus> = None;
     let required = config.gpu.count.get();
-    let result = wait_for_gpus(
+    let waiting = wait_for_gpus(
         NvmlSource::new,
         config.gpu,
         &config.watch,
         cancelled,
         |status| {
             if previous != Some(status) {
-                eprintln!(
-                    "gpu-watcher: waiting for GPUs ({}/{} candidates meet thresholds; need {})",
-                    status.eligible, status.candidates, required
+                tracing::info!(
+                    event = "waiting",
+                    eligible = status.eligible,
+                    candidates = status.candidates,
+                    required,
+                    "waiting for GPUs ({}/{} candidates meet thresholds; need {})",
+                    status.eligible,
+                    status.candidates,
+                    required
                 );
                 previous = Some(status);
             }
         },
-    )
-    .await;
+    );
+    let result = tokio::select! {
+        biased;
+        error = logging.failed() => {
+            eprintln!("gpu-watcher: logging failed while waiting: {error}");
+            return RunOutcome::ToolError;
+        }
+        result = waiting => result,
+    };
     match result {
         Ok(WaitResult::Ready(selected)) => {
             for gpu in &selected {
-                eprintln!(
-                    "gpu-watcher: selected GPU {} ({}) free_memory_bytes={} utilization={}%",
+                tracing::info!(event = "gpu_selected", gpu_index = gpu.device.index, gpu_uuid = %gpu.device.uuid,
+                    free_memory_bytes = gpu.metrics.free_memory_bytes, utilization_percent = gpu.metrics.utilization_percent,
+                    "selected GPU {} ({}) free_memory_bytes={} utilization={}%",
                     gpu.device.index,
                     gpu.device.uuid,
                     gpu.metrics.free_memory_bytes,
                     gpu.metrics.utilization_percent
                 );
             }
-            // TODO(P3-P5): create reliable logs, launch the command and send notifications.
-            eprintln!(
-                "gpu-watcher: GPU requirements met; training execution is not implemented in this P2 build"
+            // TODO(P4-P5): prepare the training log, launch the command and send notifications.
+            tracing::warn!(
+                event = "execution_pending",
+                "GPU requirements met; training execution is not implemented in this P3 build"
             );
             RunOutcome::ToolError
         }
         Ok(WaitResult::Cancelled(signal)) => {
-            eprintln!("gpu-watcher: cancelled while waiting for GPUs");
+            tracing::info!(event = "cancelled", signal = ?signal, "cancelled while waiting for GPUs");
             RunOutcome::Cancelled(signal)
         }
         Ok(WaitResult::TimedOut) => {
-            eprintln!("gpu-watcher: timed out waiting for GPUs");
+            tracing::warn!(event = "wait_timed_out", "timed out waiting for GPUs");
             RunOutcome::WaitTimedOut
         }
         Err(error) => {
-            eprintln!("gpu-watcher: {error}");
+            tracing::error!(event = "gpu_failed", error = %error, "{error}");
             if error.is_configuration_error() {
                 RunOutcome::ConfigurationError
             } else {

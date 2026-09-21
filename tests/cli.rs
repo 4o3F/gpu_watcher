@@ -33,7 +33,7 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
     }
 
     #[test]
-    fn monitoring_phase_does_not_run_training_or_create_logs() {
+    fn monitoring_phase_persists_tool_logs_without_starting_training() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("gpu-watcher.toml"), MINIMAL).unwrap();
         let output = binary()
@@ -53,10 +53,24 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("configuration validated"));
-        assert!(stderr.contains("P2"));
+        assert!(stderr.contains("P3"));
         assert!(!stderr.contains("secret-device-key"));
         assert!(!temp.path().join("training-started").exists());
-        assert!(!temp.path().join("logs").exists());
+        let log = fs::read_to_string(temp.path().join("logs/tool/watcher.jsonl")).unwrap();
+        let records: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!records.is_empty());
+        assert!(
+            records
+                .iter()
+                .all(|record| record["span"]["task_name"] == "experiment-a")
+        );
+        assert_eq!(records.last().unwrap()["event"], "watcher_finished");
+        assert!(!log.contains("secret-device-key"));
+        assert!(!log.contains("touch training-started"));
+        assert!(!temp.path().join("logs/training").exists());
     }
 
     #[test]
@@ -76,7 +90,8 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
         assert!(matches!(output.status.code(), Some(1 | 2 | 124)));
         assert!(String::from_utf8_lossy(&output.stderr).contains("configuration validated"));
         assert!(!work.path().join("logs").exists());
-        assert!(!settings.path().join("logs").exists());
+        assert!(settings.path().join("logs/tool/watcher.jsonl").is_file());
+        assert!(!settings.path().join("logs/training").exists());
     }
 
     #[test]
@@ -124,5 +139,27 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
             assert_eq!(output.status.code(), Some(2));
             assert!(!String::from_utf8_lossy(&output.stderr).contains("cannot read configuration"));
         }
+    }
+
+    #[test]
+    fn logging_initialization_failure_stops_before_gpu_wait_or_training() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("gpu-watcher.toml"), MINIMAL).unwrap();
+        fs::write(temp.path().join("logs"), "preserve this file").unwrap();
+        let output = binary()
+            .current_dir(temp.path())
+            .args(["--", "sh", "-c", "touch must-not-run"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("initialize tool log"));
+        assert!(!stderr.contains("configuration validated"));
+        assert!(!stderr.contains("secret-device-key"));
+        assert!(!temp.path().join("must-not-run").exists());
+        assert_eq!(
+            fs::read_to_string(temp.path().join("logs")).unwrap(),
+            "preserve this file"
+        );
     }
 }
