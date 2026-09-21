@@ -5,7 +5,9 @@ mod tests {
     const MINIMAL: &str = r#"
 [gpu]
 count = 1
-min_free_memory_mib = 1024
+min_free_memory_mib = 1000000000
+[watch]
+timeout_secs = 0.03
 [notifications]
 bark_urls = ["https://bark.example.invalid/secret-device-key"]
 "#;
@@ -31,7 +33,7 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
     }
 
     #[test]
-    fn phase_one_validates_default_config_without_running_training_or_creating_logs() {
+    fn monitoring_phase_does_not_run_training_or_create_logs() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("gpu-watcher.toml"), MINIMAL).unwrap();
         let output = binary()
@@ -46,11 +48,12 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
             ])
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        // This test needs no GPU: initialization can fail, no GPUs can exist, or the wait can time out.
+        assert!(matches!(output.status.code(), Some(1 | 2 | 124)));
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("configuration validated"));
-        assert!(stderr.contains("P1"));
+        assert!(stderr.contains("P2"));
         assert!(!stderr.contains("secret-device-key"));
         assert!(!temp.path().join("training-started").exists());
         assert!(!temp.path().join("logs").exists());
@@ -70,7 +73,7 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
             .args(["--", "python", "train.py"])
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert!(matches!(output.status.code(), Some(1 | 2 | 124)));
         assert!(String::from_utf8_lossy(&output.stderr).contains("configuration validated"));
         assert!(!work.path().join("logs").exists());
         assert!(!settings.path().join("logs").exists());

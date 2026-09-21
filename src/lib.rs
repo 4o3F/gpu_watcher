@@ -5,4 +5,6 @@ compile_error!("GPU Watcher currently supports Linux only");
 
 pub mod cli;
 pub mod config;
+pub mod gpu;
 pub mod outcome;
+pub mod wait;

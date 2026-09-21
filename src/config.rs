@@ -328,7 +328,7 @@ fn validate_devices(
             "exceeds the configured candidate count",
         ));
     }
-    // TODO(P2): resolve physical identities to detect index/UUID aliases and missing GPUs.
+    // Physical existence and index/UUID aliases are checked by gpu::GpuPool.
     Ok(Some(devices))
 }
 
