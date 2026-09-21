@@ -16,7 +16,9 @@ chmod +x gpu-watcher
 
 Actions artifact 的文件权限不会保留，因此这里显式执行 `chmod`。[upload-artifact 说明](https://github.com/actions/upload-artifact#permission-loss)
 
-该产物在 Ubuntu 24.04 上原生构建，目标为 Linux x86_64 GNU，依赖目标机器兼容的 glibc 和 NVIDIA 驱动；不包含驱动或训练环境。工作流不会访问 GPU、运行训练或发送 Bark 消息，也不自动创建 GitHub Release。产物保留 14 天。
+该产物在 Ubuntu 22.04 容器中原生构建，目标为 Linux x86_64 GNU，glibc 兼容基线为 `2.35`。CI 检查 ELF 版本需求并在容器内验证启动；GitHub 运行器自身使用 Ubuntu 24.04，不参与产物的 libc 链接。运行仍依赖 NVIDIA 驱动；不包含驱动或训练环境。工作流不会访问 GPU、运行训练或发送 Bark 消息，也不自动创建 GitHub Release。产物保留 14 天。
+
+旧版 Ubuntu 24.04 构建产物可能要求 `GLIBC_2.38` 或 `GLIBC_2.39`，不能在 Ubuntu 22.04 上启动。遇到该报错应使用此兼容性修复之后重新构建的产物；也可按下节在目标服务器本机编译。
 
 ### 从源码安装
 
@@ -37,7 +39,7 @@ cargo build --release --locked
 ./target/release/gpu-watcher --help
 ```
 
-离线构建需事先缓存锁文件中的依赖，此时可加 `--offline`。当前只验证了本机 `x86_64-unknown-linux-gnu` 环境；其他服务器的系统库兼容性尚未现场验证。
+离线构建需事先缓存锁文件中的依赖，此时可加 `--offline`。本机源码构建使用本机 glibc，不能自动获得 CI 的 Ubuntu 22.04 兼容基线；需要分发到 Ubuntu 22.04 时，应使用对应容器构建产物。
 
 ## 在训练目录中运行
 

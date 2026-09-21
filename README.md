@@ -36,7 +36,7 @@ gpu-watcher --config /srv/settings/gpu-watcher.toml --name experiment-b -- torch
 
 ## GitHub Actions 构建
 
-[构建工作流](.github/workflows/build.yml) 在 push、pull request 或手动触发时，使用 Ubuntu 24.04 和 Rust stable 原生编译 Linux x86_64 GNU release binary，并检查 `--help` / `--version`。
+[构建工作流](.github/workflows/build.yml) 在 push、pull request 或手动触发时，在 Ubuntu 24.04 运行器内使用 Ubuntu 22.04 容器和 Rust stable 原生编译 Linux x86_64 GNU release binary。上传前检查 glibc 需求不高于 `2.35`，并在该容器内运行 `--help` / `--version`。
 
 构建成功后，在对应 Actions 运行的 Artifacts 中下载 `gpu-watcher-x86_64-unknown-linux-gnu`，解压后运行：
 
@@ -45,7 +45,7 @@ chmod +x gpu-watcher
 ./gpu-watcher --help
 ```
 
-产物保留 14 天。运行仍需兼容的 glibc 和 NVIDIA 驱动；下载使用说明见 [使用说明](docs/usage.md#下载-actions-产物)。
+产物保留 14 天，兼容基线为 Ubuntu 22.04 / glibc 2.35。运行仍需 NVIDIA 驱动；下载使用说明见 [使用说明](docs/usage.md#下载-actions-产物)。
 
 ## 开发检查
 
