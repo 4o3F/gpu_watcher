@@ -1,6 +1,6 @@
 # 验证与验收证据
 
-本文件将可重复的本地检查与实验室实际验收分开。需求原文和 REQ 到 AC 的关系见 [RPD](RPD.md)，P6 的执行环境与结果见 [阶段记录](phases/P6.md)。
+本文件将可重复的本地检查与实验室实际验收分开。用户已决定免执行真实环境测试，见 [P7 记录](phases/P7.md)；下列现场验证边界保留，但不作为本轮待办。需求原文和 REQ 到 AC 的关系见 [RPD](RPD.md)，P6 的执行环境与结果见 [阶段记录](phases/P6.md)。
 
 ## 常规检查入口
 
@@ -23,6 +23,12 @@ cargo build --release --locked
 
 普通套件不要求 GPU。[进程测试](../tests/process.rs) 在独立子进程中验证 subreaper、信号和进程树，避免测试进程本身被取消或误回收；[HTTP 接收器](../tests/support/mod.rs) 只使用本地端口，不读取用户的真实 Bark 配置。
 
+## GitHub Actions 二进制构建
+
+[Build Linux binary](../.github/workflows/build.yml) 在 Ubuntu 24.04 上使用 Rust stable，执行 `cargo +stable build --release --locked`，检查 `--help` / `--version` 后上传 `gpu-watcher-x86_64-unknown-linux-gnu` artifact，保留 14 天。触发方式为 push、pull request 和手动运行。
+
+该工作流负责原生 release 构建，普通测试仍使用上面的本地检查入口。2026-09-21 已通过 actionlint 1.7.12、本地离线 release 构建、二进制入口及 ELF x86_64 GNU 类型核对；GitHub 托管运行器上的执行和 artifact 上传尚未实测，需工作流提交并推送后确认。
+
 ## GPU 集成检查
 
 需要可访问 NVIDIA 驱动和至少一张有少量空闲显存的整卡，单独运行：
@@ -41,28 +47,28 @@ cargo test --locked --test nvml_live -- --ignored --nocapture
 | --- | --- | --- |
 | AC-01 | [CLI 测试](../tests/cli.rs)；[参数边界](../src/cli.rs) `preserves_the_command_boundary_and_arguments`；[进程测试](../tests/process.rs) 的 environment / failure 场景 | 真实命令、参数、stdin、一次启动；帮助/版本无配置副作用 |
 | AC-02 | [配置测试](../src/config.rs) `loads_required_fields_with_documented_defaults`、`rejects_missing_required_fields_and_unknown_keys_at_all_levels`；CLI 默认/显式路径 | 静态解析和真实 CLI；`example_and_rpd_configuration_are_identical` 校验示例与 RPD TOML 一致 |
-| AC-03 | [GPU 测试](../src/gpu.rs) `explicit_scope_never_enumerates_resolves_or_samples_excluded_cards`、别名/缺失设备测试；[NVML 集成](../tests/nvml_live.rs) | 候选范围、父 CUDA mask、子进程 UUID 环境已验证；CUDA 内逻辑编号实际效果留待 P7 |
+| AC-03 | [GPU 测试](../src/gpu.rs) `explicit_scope_never_enumerates_resolves_or_samples_excluded_cards`、别名/缺失设备测试；[NVML 集成](../tests/nvml_live.rs) | 候选范围、父 CUDA mask、子进程 UUID 环境已验证；CUDA 内逻辑编号实际效果未现场验证 |
 | AC-04 | GPU `threshold_boundaries_are_inclusive_and_both_conditions_are_required`、`orders_by_memory_then_utilization_then_index_and_takes_exact_count` | 模拟指标、边界、确定性排序 |
 | AC-05 | [等待测试](../src/wait.rs) `starts_immediately_and_returns_on_the_first_qualifying_poll`、轮询/超时/慢查询测试 | 可控时钟与模拟查询，无稳定等待、无重叠突发轮询 |
 | AC-06 | 进程 failure 场景、NVML `real_nvml_selection_launches_once_with_selected_cuda_devices`；[主流程](../src/main.rs) 等待返回后进入监督 | 实际一次启动和非零不重试；GPU 轮询停止由流程结构保证 |
 | AC-07 | GPU `checks_all_candidates_before_selecting_even_when_enough_are_already_available`、`invalid_metrics_are_errors_instead_of_idle_readings`；等待 `sample_failures_are_returned_immediately_without_retry`；主流程 `gpu_failed` 分支与 [通知测试](../tests/notifications.rs) | 模拟查询故障与通知组件分别验证；CLI GPU 错误/超时有本地接收证据；未模拟真实驱动在已运行 CLI 中途掉线 |
 | AC-08 | 进程 environment 场景；NVML 选卡分离 work/settings；配置 `resolves_log_paths_without_changing_cwd_or_creating_directories` | 文件系统和真实子进程 |
 | AC-09 | 进程 environment_missing / environment_zero / environment_empty；[命令构造测试](../src/process/mod.rs) | 默认 Python 无缓冲、显式值和其余环境继承 |
-| AC-10 | [日志测试](../src/logging/mod.rs) `partial_output_is_visible_before_eof_without_a_newline`；进程 output 场景 | EOF 前输出、双管道超过容量、stderr 不自动判失败；具体训练框架缓冲留待 P7 |
+| AC-10 | [日志测试](../src/logging/mod.rs) `partial_output_is_visible_before_eof_without_a_newline`；进程 output 场景 | EOF 前输出、双管道超过容量、stderr 不自动判失败；具体训练框架缓冲未现场验证 |
 | AC-11 | [解码测试](../src/logging/output.rs)；日志 `routes_complete_training_output_and_lifecycle_through_tracing`；进程 output 场景 | UTF-8 边界、CR/LF、二进制、无换行尾部、序号和按流字节还原 |
-| AC-12 | 日志 `large_training_logs_are_never_rotated_or_deleted_and_names_cannot_escape`、`bounded_queue_applies_backpressure_without_blocking_the_async_executor_or_losing_output`；[文件测试](../src/logging/files.rs) `training_creation_never_reuses_or_truncates_an_existing_directory` | 独立目录、保留与反压；长时间真实训练留待 P7 |
+| AC-12 | 日志 `large_training_logs_are_never_rotated_or_deleted_and_names_cannot_escape`、`bounded_queue_applies_backpressure_without_blocking_the_async_executor_or_losing_output`；[文件测试](../src/logging/files.rs) `training_creation_never_reuses_or_truncates_an_existing_directory` | 独立目录、保留与反压；长时间真实训练未现场验证 |
 | AC-13 | 文件轮转、缩小预算、超大事件分片测试；[跨进程测试](../tests/logging_process.rs) | 真实文件系统、四进程并发轮转，数量/大小上限与 JSONL 完整性 |
 | AC-14 | 日志创建/追加/最终 sync 故障注入；进程 prepare_error / logging_fault；CLI `logging_initialization_failure_stops_before_gpu_wait_or_training` | 故障覆盖结果、停止进程、独立通知通道；最终工具 sync 故障与迟到通知更正分别由组件验证 |
-| AC-15 | 进程 prior_cancel / cancel_int / cancel_term / force_tree / force_session_tree / force_closed_pipes；NVML 等待和运行取消 | 实际信号、尾部输出、独立会话后代回收；tmux 与真实 torchrun 留待 P7 |
-| AC-16 | 通知 `json_post_preserves_endpoint_unicode_order_and_selected_gpus`、`all_terminal_results_have_distinct_semantics_and_no_false_start`、多端点测试；进程生命周期接收 | 本地 HTTP 各事件、任务/GPU/时间/结果与内容隔离；真实服务/手机待 P7 |
+| AC-15 | 进程 prior_cancel / cancel_int / cancel_term / force_tree / force_session_tree / force_closed_pipes；NVML 等待和运行取消 | 实际信号、尾部输出、独立会话后代回收；tmux 与真实 torchrun 未现场验证 |
+| AC-16 | 通知 `json_post_preserves_endpoint_unicode_order_and_selected_gpus`、`all_terminal_results_have_distinct_semantics_and_no_false_start`、多端点测试；进程生命周期接收 | 本地 HTTP 各事件、任务/GPU/时间/结果与内容隔离；真实服务/手机未现场验证 |
 | AC-17 | 通知 `endpoints_progress_independently_and_share_one_shutdown_budget`、重试/超时/迟到更正；进程 failure / notification_failure | 共同时限、不阻塞实际命令、失败不改 `42` / `0` 退出码 |
 | AC-18 | [结果测试](../src/outcome.rs)；进程 failure / signal_exit / 取消；日志最终 sync 故障 | 结果分类、退出码、尾部输出和训练日志独立记录；磁盘已损坏时不保证最后记录可落盘 |
 | AC-19 | 配置 `protects_secrets_in_parse_errors_debug_output_and_error_sources`；通知传输/HTTP 错误、重定向与恶意正文；CLI `http_failure_diagnostics_are_logged_without_endpoint_or_response_secrets` | 配置、网络错误边界和 tracing 诊断；不发送真实 key 进行测试 |
-| AC-20 | 尚未执行 | Linux 实验室服务器、SSH/tmux、真实 CUDA 训练和手机 Bark 到达，保留给 P7 |
+| AC-20 | 按用户决定免执行，未验证 | Linux 实验室服务器、SSH/tmux、真实 CUDA 训练和手机 Bark 到达；不标为通过 |
 
-## P7 待填写的现场证据
+## 原 P7 现场验收范围
 
-P6 不执行真实模型训练或向用户手机发测试通知。后续 P7 需记录目标环境、具体命令及日志目录，再针对以下项目补充结果：
+以下保留原定现场验收范围，供未来重新要求实测时使用；本轮按用户决定免执行，不再等待目标环境或真实端点配置：
 
 | 项目 | 需保留的证据 |
 | --- | --- |
@@ -73,4 +79,4 @@ P6 不执行真实模型训练或向用户手机发测试通知。后续 P7 需�
 | Bark 到达 | 开始、成功、失败、取消或工具故障的手机实际显示与对应任务，不暴露 key |
 | 已知限制 | 最低目标系统兼容性、MIG 排除、长期磁盘容量与任务竞争行为 |
 
-组件测试、本机 WSL 集成和现场验收的结论分别保留；P7 没有完成前不把 AC-20 标为通过。
+组件测试、本机 WSL 集成和现场验收的结论分别保留；用户免执行不等于实测通过，AC-20 维持未验证状态。

@@ -2,7 +2,7 @@
 
 Rust 编写的 Linux NVIDIA GPU 等待与训练监督工具：按 TOML 中的显存、利用率和卡数要求选择 GPU，设置 `CUDA_VISIBLE_DEVICES`，执行一次训练，并保存完整输出、发送异步 Bark 通知。
 
-**P1–P5 已提交，P6 文档与综合检查已获审核。** 本机 CPU 脚本、只读 GPU 和本地 HTTP 已验证；实验室真实训练、tmux 和手机通知到达仍待 P7。
+**P1–P6 已提交，实现与本地验证已完成。** 本机 CPU 脚本、只读 GPU 和本地 HTTP 已验证；真实环境验收按用户决定免执行，详见 [P7 记录](docs/phases/P7.md)。
 
 ## 快速开始
 
@@ -34,6 +34,19 @@ gpu-watcher --config /srv/settings/gpu-watcher.toml --name experiment-b -- torch
 
 完整的安装、tmux 操作、全部配置键、退出码、日志还原和故障排查见 [使用说明](docs/usage.md)。设计依据见 [RPD](docs/RPD.md)。
 
+## GitHub Actions 构建
+
+[构建工作流](.github/workflows/build.yml) 在 push、pull request 或手动触发时，使用 Ubuntu 24.04 和 Rust stable 原生编译 Linux x86_64 GNU release binary，并检查 `--help` / `--version`。
+
+构建成功后，在对应 Actions 运行的 Artifacts 中下载 `gpu-watcher-x86_64-unknown-linux-gnu`，解压后运行：
+
+```bash
+chmod +x gpu-watcher
+./gpu-watcher --help
+```
+
+产物保留 14 天。运行仍需兼容的 glibc 和 NVIDIA 驱动；下载使用说明见 [使用说明](docs/usage.md#下载-actions-产物)。
+
 ## 开发检查
 
 ```bash
@@ -52,4 +65,4 @@ cargo test --locked --test nvml_live -- --ignored --nocapture
 
 ## 阶段追踪
 
-P1–P5 提交分别为 `1b3b2f2`、`1aa8bd4`、`6f5c012`、`2ea1ef6`、`6e5d43a`。[P6 阶段记录](docs/phases/P6.md) 列明本次交付与验证；P6 已获审核，按用户要求提交后开始 P7。
+P1–P6 提交分别为 `1b3b2f2`、`1aa8bd4`、`6f5c012`、`2ea1ef6`、`6e5d43a`、`0d32b89`。[P6 阶段记录](docs/phases/P6.md) 列明交付与验证；P7 按用户决定免执行，AC-20 保留未验证状态。

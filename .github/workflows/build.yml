@@ -1,0 +1,47 @@
+name: Build Linux binary
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Linux x86_64 (GNU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build release binary
+        run: cargo +stable build --release --locked
+
+      - name: Check binary entry points
+        run: |
+          ./target/release/gpu-watcher --version
+          ./target/release/gpu-watcher --help
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-watcher-x86_64-unknown-linux-gnu
+          path: target/release/gpu-watcher
+          if-no-files-found: error
+          retention-days: 14

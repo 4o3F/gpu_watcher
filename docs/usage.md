@@ -4,6 +4,22 @@
 
 目前仅支持 Linux NVIDIA 整卡。运行机器需要可加载的 `libnvidia-ml.so.1`、读取 GPU 状态的权限、可用的 `/proc` 和可写日志目录。训练环境由用户准备；GPU Watcher 自身不依赖 Python、PyTorch 或 CUDA Toolkit 来编译。
 
+### 下载 Actions 产物
+
+在仓库 Actions 页打开成功的 **Build Linux binary** 运行，下载 `gpu-watcher-x86_64-unknown-linux-gnu` artifact 并解压。其中的 `gpu-watcher` 是 release binary；首次使用设置可执行权限：
+
+```bash
+chmod +x gpu-watcher
+./gpu-watcher --version
+./gpu-watcher --help
+```
+
+Actions artifact 的文件权限不会保留，因此这里显式执行 `chmod`。[upload-artifact 说明](https://github.com/actions/upload-artifact#permission-loss)
+
+该产物在 Ubuntu 24.04 上原生构建，目标为 Linux x86_64 GNU，依赖目标机器兼容的 glibc 和 NVIDIA 驱动；不包含驱动或训练环境。工作流不会访问 GPU、运行训练或发送 Bark 消息，也不自动创建 GitHub Release。产物保留 14 天。
+
+### 从源码安装
+
 在本项目目录执行：
 
 ```bash
@@ -21,7 +37,7 @@ cargo build --release --locked
 ./target/release/gpu-watcher --help
 ```
 
-离线构建需事先缓存锁文件中的依赖，此时可加 `--offline`。当前只验证了本机 `x86_64-unknown-linux-gnu` 环境；复制二进制到其他服务器后的系统库兼容性仍需在目标机器检查。
+离线构建需事先缓存锁文件中的依赖，此时可加 `--offline`。当前只验证了本机 `x86_64-unknown-linux-gnu` 环境；其他服务器的系统库兼容性尚未现场验证。
 
 ## 在训练目录中运行
 
@@ -189,4 +205,4 @@ PY
 | 日志故障导致训练停止 | 检查目录权限、磁盘空间、挂载和控制台管道；不要用会提前关闭管道的消费者截断训练输出 |
 | Bark 未到达 | 任务收尾后查 `notification_failed` / `notification_deadline`；在自己的配置中核对端点，普通日志不会打印 key |
 
-本机 CPU 脚本、只读 GPU 和本地 HTTP 的证据见 [验证说明](validation.md)。真实实验室服务器、tmux、CUDA 训练和手机通知到达仍需 P7 验收。
+本机 CPU 脚本、只读 GPU 和本地 HTTP 的证据见 [验证说明](validation.md)。真实实验室服务器、tmux、CUDA 训练和手机通知到达未现场验证；用户已决定本轮免执行该部分，见 [P7 记录](phases/P7.md)。
