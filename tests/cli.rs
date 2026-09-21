@@ -53,7 +53,7 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("configuration validated"));
-        assert!(stderr.contains("P3"));
+        assert!(stderr.contains("Bark notifications pending P5"));
         assert!(!stderr.contains("secret-device-key"));
         assert!(!temp.path().join("training-started").exists());
         let log = fs::read_to_string(temp.path().join("logs/tool/watcher.jsonl")).unwrap();

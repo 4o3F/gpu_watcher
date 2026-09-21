@@ -31,6 +31,11 @@ const TRAINING_TARGET: &str = "gpu_watcher::training";
 const TRAINING_OUTPUT_TARGET: &str = "gpu_watcher::training::output";
 const QUEUE_CAPACITY: usize = 128;
 
+/// Bootstrap and failed-logger diagnostics must not panic on a broken stderr.
+pub fn stderr_fallback(message: impl fmt::Display) {
+    let _ = writeln!(io::stderr(), "gpu-watcher: {message}");
+}
+
 #[derive(Clone, Debug, Error)]
 #[error("{operation}: {message}")]
 pub struct LogFailure {
@@ -143,11 +148,17 @@ struct RunContext {
 
 /// Owns the logging worker. Explicit shutdown reports final sync failures.
 pub struct Logging {
+    handle: LoggingHandle,
+    worker: Option<JoinHandle<()>>,
+}
+
+/// Cloneable frontend; worker shutdown remains owned by `Logging`.
+#[derive(Clone)]
+pub struct LoggingHandle {
     producer: Producer,
     dispatch: Dispatch,
-    run: RunContext,
+    run: Arc<RunContext>,
     span: Span,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl Logging {
@@ -165,10 +176,10 @@ impl Logging {
     }
 
     fn spawn(task_name: &str, mut backend: Backend, capacity: usize) -> Result<Self, LogFailure> {
-        let run = RunContext {
+        let run = Arc::new(RunContext {
             task_name: task_name.to_owned(),
             run_id: Uuid::new_v4().to_string(),
-        };
+        });
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let failures = Failures::new();
         let producer = Producer {
@@ -197,14 +208,91 @@ impl Logging {
             })
             .map_err(|error| LogFailure::new("start logging worker", error))?;
         Ok(Self {
-            producer,
-            dispatch,
-            run,
-            span,
+            handle: LoggingHandle {
+                producer,
+                dispatch,
+                run,
+                span,
+            },
             worker: Some(worker),
         })
     }
 
+    pub fn handle(&self) -> LoggingHandle {
+        self.handle.clone()
+    }
+    pub fn dispatch(&self) -> &Dispatch {
+        self.handle.dispatch()
+    }
+    pub fn span(&self) -> &Span {
+        self.handle.span()
+    }
+    pub fn in_scope<T>(&self, action: impl FnOnce() -> T) -> T {
+        self.handle.in_scope(action)
+    }
+    pub async fn failed(&self) -> LogFailure {
+        self.handle.failed().await
+    }
+    pub fn flush(&self) -> Result<(), LogFailure> {
+        self.handle.flush()
+    }
+    pub fn prepare_training(
+        &self,
+        gpus: &[GpuSnapshot],
+        cwd: &Path,
+    ) -> Result<TrainingLog, LogFailure> {
+        self.handle.prepare_training(gpus, cwd)
+    }
+
+    pub fn shutdown(mut self) -> Result<(), LogFailure> {
+        self.close()
+    }
+
+    fn close(&mut self) -> Result<(), LogFailure> {
+        let Some(worker) = self.worker.take() else {
+            return self.handle.producer.failures.check();
+        };
+        // A reader/formatter can report a failure while the writer is still alive.
+        // Shutdown must bypass the failed-producer check so that worker can still exit.
+        let (reply, response) = mpsc::channel();
+        let result = self
+            .handle
+            .producer
+            .sender
+            .send(Message::Shutdown(reply))
+            .map_err(|_| {
+                self.handle
+                    .producer
+                    .failures
+                    .set(LogFailure::new("logging worker", "writer stopped"))
+            })
+            .and_then(|()| {
+                response.recv().map_err(|_| {
+                    self.handle.producer.failures.set(LogFailure::new(
+                        "logging worker",
+                        "shutdown was not acknowledged",
+                    ))
+                })
+            })
+            .and_then(|result| result);
+        if worker.join().is_err() {
+            return Err(self
+                .handle
+                .producer
+                .failures
+                .set(LogFailure::new("join logging worker", "writer panicked")));
+        }
+        self.handle.producer.failures.check().and(result)
+    }
+}
+
+impl Drop for Logging {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+impl LoggingHandle {
     pub fn dispatch(&self) -> &Dispatch {
         &self.dispatch
     }
@@ -275,48 +363,34 @@ impl Logging {
         Ok(log)
     }
 
-    pub fn shutdown(mut self) -> Result<(), LogFailure> {
-        self.close()
-    }
-
-    fn close(&mut self) -> Result<(), LogFailure> {
-        let Some(worker) = self.worker.take() else {
-            return self.producer.failures.check();
-        };
-        // A reader/formatter can report a failure while the writer is still alive.
-        // Shutdown must bypass the failed-producer check so that worker can still exit.
-        let (reply, response) = mpsc::channel();
-        let result = self
-            .producer
-            .sender
-            .send(Message::Shutdown(reply))
-            .map_err(|_| {
+    pub async fn prepare_training_async(
+        &self,
+        gpus: Vec<GpuSnapshot>,
+        cwd: PathBuf,
+    ) -> Result<TrainingLog, LogFailure> {
+        let handle = self.clone();
+        tokio::task::spawn_blocking(move || handle.prepare_training(&gpus, &cwd))
+            .await
+            .map_err(|error| {
                 self.producer
                     .failures
-                    .set(LogFailure::new("logging worker", "writer stopped"))
-            })
-            .and_then(|()| {
-                response.recv().map_err(|_| {
-                    self.producer.failures.set(LogFailure::new(
-                        "logging worker",
-                        "shutdown was not acknowledged",
-                    ))
-                })
-            })
-            .and_then(|result| result);
-        if worker.join().is_err() {
-            return Err(self
-                .producer
-                .failures
-                .set(LogFailure::new("join logging worker", "writer panicked")));
-        }
-        self.producer.failures.check().and(result)
+                    .set(LogFailure::new("join log preparation", error))
+            })?
     }
-}
 
-impl Drop for Logging {
-    fn drop(&mut self) {
-        let _ = self.close();
+    pub async fn event(&self, event: impl FnOnce() + Send + 'static) -> Result<(), LogFailure> {
+        let handle = self.clone();
+        tokio::task::spawn_blocking(move || {
+            handle.producer.failures.check()?;
+            handle.in_scope(event);
+            handle.producer.failures.check()
+        })
+        .await
+        .map_err(|error| {
+            self.producer
+                .failures
+                .set(LogFailure::new("join log event", error))
+        })?
     }
 }
 
@@ -357,10 +431,31 @@ impl TrainingLog {
     }
 
     pub fn started(&self, pid: u32) -> Result<(), LogFailure> {
+        self.record_started(pid)?;
+        self.producer.flush()
+    }
+
+    // Preparation has already synced an empty queue. Enqueue start before either
+    // reader can publish output, without waiting for a second fsync after spawn.
+    pub(crate) fn record_started(&self, pid: u32) -> Result<(), LogFailure> {
         self.record_event(|sequence| {
             tracing::info!(target: TRAINING_TARGET, event = "run_started", sequence, pid, "training started");
-        })?;
-        self.producer.flush()
+        })
+    }
+
+    pub async fn finish_async(
+        &self,
+        outcome: RunOutcome,
+        elapsed: Duration,
+    ) -> Result<(), LogFailure> {
+        let log = self.clone();
+        tokio::task::spawn_blocking(move || log.finish(outcome, elapsed))
+            .await
+            .map_err(|error| {
+                self.producer
+                    .failures
+                    .set(LogFailure::new("join log finalization", error))
+            })?
     }
 
     /// Call only after both output streams have reached EOF and their capture tasks joined.
@@ -890,9 +985,9 @@ mod tests {
         });
         let logging = Logging::spawn("fault", backend, 1).unwrap();
         let training = TrainingLog {
-            producer: logging.producer.clone(),
-            dispatch: logging.dispatch.clone(),
-            span: logging.span.clone(),
+            producer: logging.handle.producer.clone(),
+            dispatch: logging.handle.dispatch.clone(),
+            span: logging.handle.span.clone(),
             sequence: Arc::new(Mutex::new(0)),
             directory: temp.path().to_path_buf(),
         };
@@ -933,9 +1028,9 @@ mod tests {
         });
         let logging = Logging::spawn("sync-fault", backend, 1).unwrap();
         let training = TrainingLog {
-            producer: logging.producer.clone(),
-            dispatch: logging.dispatch.clone(),
-            span: logging.span.clone(),
+            producer: logging.handle.producer.clone(),
+            dispatch: logging.handle.dispatch.clone(),
+            span: logging.handle.span.clone(),
             sequence: Arc::new(Mutex::new(0)),
             directory: temp.path().to_path_buf(),
         };
@@ -948,7 +1043,7 @@ mod tests {
     fn a_failure_reported_outside_the_writer_does_not_deadlock_shutdown() {
         let temp = tempfile::tempdir().unwrap();
         let logging = Logging::spawn("fault", backend(temp.path()).0, 1).unwrap();
-        logging.producer.failures.set(LogFailure::new(
+        logging.handle.producer.failures.set(LogFailure::new(
             "read training output",
             "injected read failure",
         ));

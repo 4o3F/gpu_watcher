@@ -47,29 +47,61 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
     }
 
     #[test]
-    #[ignore = "read-only live NVML verification; requires a GPU with at least 1 MiB free"]
-    fn real_nvml_read_only_selection_ignores_parent_cuda_mask() {
+    #[ignore = "read-only NVML plus a CPU-only command; requires a GPU with at least 1 MiB free"]
+    fn real_nvml_selection_launches_once_with_selected_cuda_devices() {
         let uuid = first_gpu_uuid();
         for selectors in [String::new(), format!("devices = [\"{uuid}\"]")] {
             let temp = tempfile::tempdir().unwrap();
-            fs::write(temp.path().join("gpu-watcher.toml"), config(&selectors, 1)).unwrap();
+            let work = temp.path().join("work");
+            let settings = temp.path().join("settings");
+            fs::create_dir(&work).unwrap();
+            fs::create_dir(&settings).unwrap();
+            let config_path = settings.join("gpu-watcher.toml");
+            fs::write(&config_path, config(&selectors, 1)).unwrap();
+            let script = "import json,os,pathlib; pathlib.Path('started').open('a').write('x'); print(json.dumps({'cuda':os.environ['CUDA_VISIBLE_DEVICES'],'cwd':os.getcwd()}))";
             let output = binary()
-                .current_dir(temp.path())
+                .current_dir(&work)
                 .env("CUDA_VISIBLE_DEVICES", "")
-                .args(["--", "sh", "-c", "touch must-not-start-training"])
+                .arg("--config")
+                .arg(&config_path)
+                .args(["--", "python3", "-c", script])
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert_eq!(output.status.code(), Some(0), "{stderr}");
             assert!(stderr.contains("selected GPU"), "{stderr}");
             if !selectors.is_empty() {
                 assert!(stderr.contains(&uuid), "{stderr}");
             }
-            assert!(stderr.contains("training execution is not implemented"));
+            let environment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(environment["cwd"], work.to_string_lossy().as_ref());
+            assert_ne!(environment["cuda"], "");
+            if !selectors.is_empty() {
+                assert_eq!(environment["cuda"], uuid);
+            }
             assert!(!stderr.contains("do-not-send"));
-            assert!(!temp.path().join("must-not-start-training").exists());
-            assert!(temp.path().join("logs/tool/watcher.jsonl").is_file());
-            assert!(!temp.path().join("logs/training").exists());
+            assert_eq!(fs::read(work.join("started")).unwrap(), b"x");
+            assert!(!work.join("logs").exists());
+            assert!(settings.join("logs/tool/watcher.jsonl").is_file());
+            let directories = fs::read_dir(settings.join("logs/training"))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            assert_eq!(directories.len(), 1);
+            let records: Vec<serde_json::Value> =
+                fs::read_to_string(directories[0].path().join("training.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            assert_eq!(records.last().unwrap()["outcome"], "training_succeeded");
+            assert_eq!(
+                records
+                    .iter()
+                    .find(|record| record["event"] == "gpu_selected")
+                    .unwrap()["gpu_uuid"],
+                environment["cuda"]
+            );
         }
     }
 
@@ -140,6 +172,77 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             assert!(remaining.contains("cancelled while waiting"), "{remaining}");
             assert!(temp.path().join("logs/tool/watcher.jsonl").is_file());
             assert!(!temp.path().join("logs/training").exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only GPU selection and signal forwarding to a CPU-only script"]
+    fn real_nvml_running_command_receives_cancellation_after_gpu_wait() {
+        let uuid = first_gpu_uuid();
+        for (signal, code, expected) in [
+            ("-INT", 130, b"2".as_slice()),
+            ("-TERM", 143, b"15".as_slice()),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            fs::write(
+                temp.path().join("gpu-watcher.toml"),
+                config(&format!("devices = [\"{uuid}\"]"), 1),
+            )
+            .unwrap();
+            let script = "import os,pathlib,signal,sys,time\ndef stop(n,f):\n os.write(1,str(n).encode()); sys.exit(0)\nsignal.signal(signal.SIGINT,stop)\nsignal.signal(signal.SIGTERM,stop)\npathlib.Path('ready').write_text('ready')\nwhile True: time.sleep(1)";
+            let mut child = binary()
+                .current_dir(temp.path())
+                .args(["--", "python3", "-c", script])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            while !temp.path().join("ready").exists()
+                && start.elapsed() < std::time::Duration::from_secs(5)
+            {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !temp.path().join("ready").exists() {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "command did not start: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            assert!(
+                Command::new("kill")
+                    .arg(signal)
+                    .arg(child.id().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, expected);
+            let directory = fs::read_dir(temp.path().join("logs/training"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let records: Vec<serde_json::Value> =
+                fs::read_to_string(directory.path().join("training.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            assert_eq!(records.last().unwrap()["outcome"], "cancelled");
+            assert_eq!(records.last().unwrap()["exit_code"], code);
         }
     }
 }

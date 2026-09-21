@@ -8,4 +8,5 @@ pub mod config;
 pub mod gpu;
 pub mod logging;
 pub mod outcome;
+pub mod process;
 pub mod wait;

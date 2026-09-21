@@ -3,11 +3,12 @@ use gpu_watcher::{
     cli::Cli,
     config::Config,
     gpu::{NvmlSource, PollStatus},
-    logging::Logging,
+    logging::{Logging, stderr_fallback},
     outcome::{CancelSignal, RunOutcome},
+    process::run_training,
     wait::{WaitResult, wait_for_gpus},
 };
-use std::{process::ExitCode, time::Duration};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
 
 fn main() -> ExitCode {
@@ -19,19 +20,28 @@ fn main() -> ExitCode {
     let config = match Config::load(&cli.config) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("gpu-watcher: {error}");
+            stderr_fallback(error);
             return RunOutcome::ConfigurationError.exit_code().into();
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            stderr_fallback(format_args!(
+                "cannot resolve training working directory: {error}"
+            ));
+            return RunOutcome::ToolError.exit_code().into();
         }
     };
     let logging = match Logging::start(&config.logging, &cli.task_name()) {
         Ok(logging) => logging,
         Err(error) => {
-            eprintln!("gpu-watcher: {error}");
+            stderr_fallback(error);
             return RunOutcome::ToolError.exit_code().into();
         }
     };
     if let Err(error) = tracing::dispatcher::set_global_default(logging.dispatch().clone()) {
-        eprintln!("gpu-watcher: cannot install tracing: {error}");
+        stderr_fallback(format_args!("cannot install tracing: {error}"));
         return finish_logging(logging, RunOutcome::ToolError);
     }
     let run_span = logging.span().clone();
@@ -46,7 +56,7 @@ fn main() -> ExitCode {
             return finish_logging(logging, RunOutcome::ToolError);
         }
     };
-    let outcome = runtime.block_on(monitor(config, &logging));
+    let outcome = runtime.block_on(monitor(config, cli.command, cwd, &logging));
     // NVML C calls cannot be interrupted. A timed-out/cancelled read must not make
     // runtime shutdown wait indefinitely for a detached blocking driver job.
     runtime.shutdown_timeout(Duration::ZERO);
@@ -62,13 +72,18 @@ fn main() -> ExitCode {
 fn finish_logging(logging: Logging, outcome: RunOutcome) -> ExitCode {
     if let Err(error) = logging.shutdown() {
         // The failed logger cannot report its own IO failure reliably.
-        eprintln!("gpu-watcher: logging failed: {error}");
+        stderr_fallback(format_args!("logging failed: {error}"));
         return RunOutcome::ToolError.exit_code().into();
     }
     outcome.exit_code().into()
 }
 
-async fn monitor(config: Config, logging: &Logging) -> RunOutcome {
+async fn monitor(
+    config: Config,
+    command: Vec<OsString>,
+    cwd: PathBuf,
+    logging: &Logging,
+) -> RunOutcome {
     let (mut interrupt, mut terminate) = match (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
@@ -81,7 +96,7 @@ async fn monitor(config: Config, logging: &Logging) -> RunOutcome {
     };
     tracing::info!(
         event = "watcher_started",
-        "configuration validated; P3 monitors GPUs and saves tool logs; training and Bark are not implemented yet"
+        "configuration validated; waiting for training GPUs (Bark notifications pending P5)"
     );
     let cancelled = async {
         tokio::select! {
@@ -90,13 +105,14 @@ async fn monitor(config: Config, logging: &Logging) -> RunOutcome {
             _ = terminate.recv() => CancelSignal::Terminate,
         }
     };
+    tokio::pin!(cancelled);
     let mut previous: Option<PollStatus> = None;
     let required = config.gpu.count.get();
     let waiting = wait_for_gpus(
         NvmlSource::new,
         config.gpu,
         &config.watch,
-        cancelled,
+        &mut cancelled,
         |status| {
             if previous != Some(status) {
                 tracing::info!(
@@ -116,7 +132,7 @@ async fn monitor(config: Config, logging: &Logging) -> RunOutcome {
     let result = tokio::select! {
         biased;
         error = logging.failed() => {
-            eprintln!("gpu-watcher: logging failed while waiting: {error}");
+            stderr_fallback(format_args!("logging failed while waiting: {error}"));
             return RunOutcome::ToolError;
         }
         result = waiting => result,
@@ -133,12 +149,16 @@ async fn monitor(config: Config, logging: &Logging) -> RunOutcome {
                     gpu.metrics.utilization_percent
                 );
             }
-            // TODO(P4-P5): prepare the training log, launch the command and send notifications.
-            tracing::warn!(
-                event = "execution_pending",
-                "GPU requirements met; training execution is not implemented in this P3 build"
-            );
-            RunOutcome::ToolError
+            // TODO(P5): send asynchronous start, completion and failure notifications.
+            run_training(
+                &command,
+                selected,
+                &cwd,
+                &config.process,
+                logging.handle(),
+                cancelled.as_mut(),
+            )
+            .await
         }
         Ok(WaitResult::Cancelled(signal)) => {
             tracing::info!(event = "cancelled", signal = ?signal, "cancelled while waiting for GPUs");
