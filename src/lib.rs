@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod gpu;
 pub mod logging;
+pub mod notifications;
 pub mod outcome;
 pub mod process;
 pub mod wait;

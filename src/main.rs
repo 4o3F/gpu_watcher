@@ -4,6 +4,7 @@ use gpu_watcher::{
     config::Config,
     gpu::{NvmlSource, PollStatus},
     logging::{Logging, stderr_fallback},
+    notifications::Notifications,
     outcome::{CancelSignal, RunOutcome},
     process::run_training,
     wait::{WaitResult, wait_for_gpus},
@@ -24,58 +25,126 @@ fn main() -> ExitCode {
             return RunOutcome::ConfigurationError.exit_code().into();
         }
     };
-    let cwd = match std::env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(error) => {
-            stderr_fallback(format_args!(
-                "cannot resolve training working directory: {error}"
-            ));
-            return RunOutcome::ToolError.exit_code().into();
-        }
-    };
-    let logging = match Logging::start(&config.logging, &cli.task_name()) {
-        Ok(logging) => logging,
-        Err(error) => {
-            stderr_fallback(error);
-            return RunOutcome::ToolError.exit_code().into();
-        }
-    };
-    if let Err(error) = tracing::dispatcher::set_global_default(logging.dispatch().clone()) {
-        stderr_fallback(format_args!("cannot install tracing: {error}"));
-        return finish_logging(logging, RunOutcome::ToolError);
-    }
-    let run_span = logging.span().clone();
-    let _entered = run_span.enter();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            tracing::error!(event = "runtime_failed", error = %error, "cannot initialize runtime");
-            return finish_logging(logging, RunOutcome::ToolError);
+            stderr_fallback(format_args!("cannot initialize runtime: {error}"));
+            return RunOutcome::ToolError.exit_code().into();
         }
     };
-    let outcome = runtime.block_on(monitor(config, cli.command, cwd, &logging));
-    // NVML C calls cannot be interrupted. A timed-out/cancelled read must not make
-    // runtime shutdown wait indefinitely for a detached blocking driver job.
+    let outcome = runtime.block_on(run(config, cli));
+    // A blocked NVML C call must not delay cancellation or notification shutdown.
     runtime.shutdown_timeout(Duration::ZERO);
+    outcome.exit_code().into()
+}
+
+async fn run(config: Config, cli: Cli) -> RunOutcome {
+    let mut notifications =
+        Notifications::new(&config.notifications, &cli.task_name(), &config.gpu);
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            stderr_fallback(format_args!(
+                "cannot resolve training working directory: {error}"
+            ));
+            notifications.fault("cannot resolve training working directory");
+            return finalize(None, &mut notifications, RunOutcome::ToolError).await;
+        }
+    };
+    let logging = match Logging::start(&config.logging, &cli.task_name()) {
+        Ok(logging) => logging,
+        Err(error) => {
+            stderr_fallback(error);
+            notifications.fault("cannot initialize tool logging");
+            return finalize(None, &mut notifications, RunOutcome::ToolError).await;
+        }
+    };
+    if let Err(error) = tracing::dispatcher::set_global_default(logging.dispatch().clone()) {
+        stderr_fallback(format_args!("cannot install tracing: {error}"));
+        notifications.fault("cannot initialize tracing");
+        return finalize(Some(logging), &mut notifications, RunOutcome::ToolError).await;
+    }
+    let run_span = logging.span().clone();
+    let _entered = run_span.enter();
+    let outcome = monitor(config, cli.command, cwd, &logging, &mut notifications).await;
     tracing::info!(
         event = "watcher_finished",
         outcome = outcome.kind(),
         exit_code = outcome.exit_code(),
         "GPU watcher finished"
     );
-    finish_logging(logging, outcome)
+    finalize(Some(logging), &mut notifications, outcome).await
 }
 
-fn finish_logging(logging: Logging, outcome: RunOutcome) -> ExitCode {
-    if let Err(error) = logging.shutdown() {
-        // The failed logger cannot report its own IO failure reliably.
-        stderr_fallback(format_args!("logging failed: {error}"));
-        return RunOutcome::ToolError.exit_code().into();
+async fn finalize(
+    logging: Option<Logging>,
+    notifications: &mut Notifications,
+    mut outcome: RunOutcome,
+) -> RunOutcome {
+    notifications.complete(outcome);
+    if let Some(logging) = &logging {
+        tokio::select! {
+            biased;
+            error = logging.failed() => {
+                stderr_fallback(error);
+                outcome = RunOutcome::ToolError;
+                notifications.fault("tool logging failed during notification cleanup");
+                notifications.settle().await;
+            }
+            () = notifications.settle() => {}
+        }
+    } else {
+        notifications.settle().await;
     }
-    outcome.exit_code().into()
+    // Delivery diagnostics cannot block process supervision. They are collected
+    // until cleanup and then written through the normal tracing formatter.
+    for failure in notifications.take_failures() {
+        notification_warning(logging.as_ref(), "notification_failed", failure.to_string()).await;
+    }
+    if notifications.expired() {
+        notification_warning(
+            logging.as_ref(),
+            "notification_deadline",
+            "Bark shutdown budget exhausted; pending requests cancelled".into(),
+        )
+        .await;
+    }
+    if let Some(logging) = logging {
+        let closed = tokio::task::spawn_blocking(move || logging.shutdown()).await;
+        if !matches!(closed, Ok(Ok(()))) {
+            stderr_fallback(format_args!("logging shutdown failed: {closed:?}"));
+            outcome = RunOutcome::ToolError;
+            notifications.phase("logging shutdown");
+            notifications
+                .fault("tool log finalization failed; overrides any earlier training result");
+            // A late fault gets only the remainder of the original budget.
+            notifications.settle().await;
+        }
+    }
+    for failure in notifications.take_failures() {
+        stderr_fallback(failure);
+    }
+    notifications.close().await;
+    outcome
+}
+
+async fn notification_warning(logging: Option<&Logging>, event: &'static str, message: String) {
+    if let Some(logging) = logging {
+        let fallback = message.clone();
+        if logging
+            .handle()
+            .event(move || tracing::warn!(event, "{message}"))
+            .await
+            .is_err()
+        {
+            stderr_fallback(fallback);
+        }
+    } else {
+        stderr_fallback(message);
+    }
 }
 
 async fn monitor(
@@ -83,20 +152,23 @@ async fn monitor(
     command: Vec<OsString>,
     cwd: PathBuf,
     logging: &Logging,
+    notifications: &mut Notifications,
 ) -> RunOutcome {
+    notifications.phase("waiting for GPUs");
     let (mut interrupt, mut terminate) = match (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
     ) {
         (Ok(interrupt), Ok(terminate)) => (interrupt, terminate),
         (Err(error), _) | (_, Err(error)) => {
+            notifications.fault("cannot install cancellation signal handlers");
             tracing::error!(event = "signal_setup_failed", error = %error, "cannot install signal handlers");
             return RunOutcome::ToolError;
         }
     };
     tracing::info!(
         event = "watcher_started",
-        "configuration validated; waiting for training GPUs (Bark notifications pending P5)"
+        "configuration validated; waiting for training GPUs"
     );
     let cancelled = async {
         tokio::select! {
@@ -132,6 +204,7 @@ async fn monitor(
     let result = tokio::select! {
         biased;
         error = logging.failed() => {
+            notifications.fault("logging failed while waiting for GPUs");
             stderr_fallback(format_args!("logging failed while waiting: {error}"));
             return RunOutcome::ToolError;
         }
@@ -149,7 +222,6 @@ async fn monitor(
                     gpu.metrics.utilization_percent
                 );
             }
-            // TODO(P5): send asynchronous start, completion and failure notifications.
             run_training(
                 &command,
                 selected,
@@ -157,6 +229,7 @@ async fn monitor(
                 &config.process,
                 logging.handle(),
                 cancelled.as_mut(),
+                notifications,
             )
             .await
         }
@@ -169,6 +242,11 @@ async fn monitor(
             RunOutcome::WaitTimedOut
         }
         Err(error) => {
+            notifications.fault(if error.is_configuration_error() {
+                "invalid GPU candidates or insufficient candidate count"
+            } else {
+                "cannot read required GPU state"
+            });
             tracing::error!(event = "gpu_failed", error = %error, "{error}");
             if error.is_configuration_error() {
                 RunOutcome::ConfigurationError

@@ -1,3 +1,6 @@
+#[path = "support/mod.rs"]
+mod support;
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -5,6 +8,8 @@ mod tests {
         io::{BufRead, BufReader, Read},
         process::{Command, Stdio},
     };
+
+    use super::support::{self, Server};
 
     use gpu_watcher::{
         config::DeviceSelector,
@@ -25,7 +30,7 @@ mod tests {
         device.uuid
     }
 
-    fn config(selectors: &str, min_free_mib: u64) -> String {
+    fn config(selectors: &str, min_free_mib: u64, endpoint: &str) -> String {
         format!(
             r#"
 [gpu]
@@ -37,7 +42,7 @@ max_utilization_percent = 100
 poll_interval_secs = 0.1
 timeout_secs = 5
 [notifications]
-bark_urls = ["https://bark.example.invalid/do-not-send"]
+bark_urls = ["{endpoint}"]
 "#
         )
     }
@@ -50,6 +55,7 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
     #[ignore = "read-only NVML plus a CPU-only command; requires a GPU with at least 1 MiB free"]
     fn real_nvml_selection_launches_once_with_selected_cuda_devices() {
         let uuid = first_gpu_uuid();
+        let receiver = Server::new(vec![]);
         for selectors in [String::new(), format!("devices = [\"{uuid}\"]")] {
             let temp = tempfile::tempdir().unwrap();
             let work = temp.path().join("work");
@@ -57,7 +63,7 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             fs::create_dir(&work).unwrap();
             fs::create_dir(&settings).unwrap();
             let config_path = settings.join("gpu-watcher.toml");
-            fs::write(&config_path, config(&selectors, 1)).unwrap();
+            fs::write(&config_path, config(&selectors, 1, &receiver.url)).unwrap();
             let script = "import json,os,pathlib; pathlib.Path('started').open('a').write('x'); print(json.dumps({'cuda':os.environ['CUDA_VISIBLE_DEVICES'],'cwd':os.getcwd()}))";
             let output = binary()
                 .current_dir(&work)
@@ -79,7 +85,7 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             if !selectors.is_empty() {
                 assert_eq!(environment["cuda"], uuid);
             }
-            assert!(!stderr.contains("do-not-send"));
+            assert!(!stderr.contains("secret-device-key"));
             assert_eq!(fs::read(work.join("started")).unwrap(), b"x");
             assert!(!work.join("logs").exists());
             assert!(settings.join("logs/tool/watcher.jsonl").is_file());
@@ -103,16 +109,26 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
                 environment["cuda"]
             );
         }
+        assert_eq!(
+            support::events(&receiver),
+            [
+                "training_started",
+                "training_succeeded",
+                "training_started",
+                "training_succeeded"
+            ]
+        );
     }
 
     #[test]
     #[ignore = "read-only live NVML verification; requires a working NVIDIA GPU"]
     fn real_nvml_read_only_rejects_physical_index_uuid_aliases() {
         let uuid = first_gpu_uuid();
+        let receiver = Server::new(vec![]);
         let temp = tempfile::tempdir().unwrap();
         fs::write(
             temp.path().join("gpu-watcher.toml"),
-            config(&format!("devices = [0, \"{uuid}\"]"), 1),
+            config(&format!("devices = [0, \"{uuid}\"]"), 1, &receiver.url),
         )
         .unwrap();
         let output = binary()
@@ -120,6 +136,7 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             .args(["--", "true"])
             .output()
             .unwrap();
+        assert_eq!(support::events(&receiver), ["tool_error"]);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("same physical GPU"));
     }
@@ -128,11 +145,16 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
     #[ignore = "read-only live NVML verification with signals sent only to the test's own child"]
     fn real_nvml_read_only_wait_can_be_cancelled_by_sigint_or_sigterm() {
         let uuid = first_gpu_uuid();
+        let receiver = Server::new(vec![]);
         for (signal, code) in [("-INT", 130), ("-TERM", 143)] {
             let temp = tempfile::tempdir().unwrap();
             fs::write(
                 temp.path().join("gpu-watcher.toml"),
-                config(&format!("devices = [\"{uuid}\"]"), 1000000000),
+                config(
+                    &format!("devices = [\"{uuid}\"]"),
+                    1000000000,
+                    &receiver.url,
+                ),
             )
             .unwrap();
             let mut child = binary()
@@ -173,12 +195,14 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             assert!(temp.path().join("logs/tool/watcher.jsonl").is_file());
             assert!(!temp.path().join("logs/training").exists());
         }
+        assert_eq!(support::events(&receiver), ["cancelled", "cancelled"]);
     }
 
     #[test]
     #[ignore = "read-only GPU selection and signal forwarding to a CPU-only script"]
     fn real_nvml_running_command_receives_cancellation_after_gpu_wait() {
         let uuid = first_gpu_uuid();
+        let receiver = Server::new(vec![]);
         for (signal, code, expected) in [
             ("-INT", 130, b"2".as_slice()),
             ("-TERM", 143, b"15".as_slice()),
@@ -186,7 +210,7 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             let temp = tempfile::tempdir().unwrap();
             fs::write(
                 temp.path().join("gpu-watcher.toml"),
-                config(&format!("devices = [\"{uuid}\"]"), 1),
+                config(&format!("devices = [\"{uuid}\"]"), 1, &receiver.url),
             )
             .unwrap();
             let script = "import os,pathlib,signal,sys,time\ndef stop(n,f):\n os.write(1,str(n).encode()); sys.exit(0)\nsignal.signal(signal.SIGINT,stop)\nsignal.signal(signal.SIGTERM,stop)\npathlib.Path('ready').write_text('ready')\nwhile True: time.sleep(1)";
@@ -244,5 +268,14 @@ bark_urls = ["https://bark.example.invalid/do-not-send"]
             assert_eq!(records.last().unwrap()["outcome"], "cancelled");
             assert_eq!(records.last().unwrap()["exit_code"], code);
         }
+        assert_eq!(
+            support::events(&receiver),
+            [
+                "training_started",
+                "cancelled",
+                "training_started",
+                "cancelled"
+            ]
+        );
     }
 }

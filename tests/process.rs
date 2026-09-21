@@ -1,3 +1,6 @@
+#[path = "support/mod.rs"]
+mod support;
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -11,11 +14,13 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use super::support::{self, Reply, Server};
     use base64::{Engine, engine::general_purpose::STANDARD};
     use gpu_watcher::{
         config::{LoggingConfig, ProcessConfig, ToolLogConfig},
         gpu::{GpuIdentity, GpuMetrics, GpuSnapshot},
         logging::Logging,
+        notifications::Notifications,
         outcome::{CancelSignal, RunOutcome},
         process::run_training,
     };
@@ -143,6 +148,7 @@ while True:
                 args.extend([OsString::from(""), "a b;$HOME".into(), "--name".into(), OsString::from_vec(vec![0xff, b'A'])]);
             }
             "output" => args.push(OUTPUT.into()),
+            "notification_failure" => args.push("import pathlib; pathlib.Path('runs').open('a').write('x')".into()),
             "failure" => args.push("import os,pathlib,sys; pathlib.Path('runs').open('a').write('x'); os.write(1,b'before-failure'); sys.exit(42)".into()),
             "signal_exit" => args.push("import os,signal; os.kill(os.getpid(),signal.SIGTERM)".into()),
             "cancel_int" | "cancel_term" => args.push(CANCEL.into()),
@@ -193,8 +199,22 @@ while True:
             .enable_all()
             .build()
             .unwrap();
+        let receiver = Server::new(if matches!(case, "failure" | "notification_failure") {
+            vec![Reply {
+                delay: Duration::from_secs(60),
+                ..Reply::default()
+            }]
+        } else {
+            vec![]
+        });
+        let notification_config = support::config(&[&receiver.url], 0.2);
         let started = Instant::now();
         let result = runtime.block_on(async {
+            let mut notifications = Notifications::new(
+                &notification_config.notifications,
+                case,
+                &notification_config.gpu,
+            );
             let cancelled = async {
                 if case == "prior_cancel" {
                     return CancelSignal::Interrupt;
@@ -219,7 +239,7 @@ while True:
                     std::future::pending().await
                 }
             };
-            run_training(
+            let outcome = run_training(
                 &args,
                 gpus(),
                 &work,
@@ -228,8 +248,44 @@ while True:
                 },
                 logging.handle(),
                 cancelled,
+                &mut notifications,
             )
-            .await
+            .await;
+            let process_elapsed = started.elapsed();
+            notifications.settle().await;
+            let events = support::events(&receiver);
+            if matches!(case, "failure" | "notification_failure") {
+                assert!(
+                    process_elapsed < Duration::from_secs(1),
+                    "slow endpoint delayed real command"
+                );
+                assert_eq!(outcome.exit_code(), if case == "failure" { 42 } else { 0 });
+                assert!(notifications.expired());
+            } else {
+                assert!(notifications.take_failures().is_empty());
+                let expected = if matches!(
+                    case,
+                    "spawn_error" | "prepare_error" | "prior_cancel" | "unrelated_child"
+                ) {
+                    vec![outcome.kind().to_string()]
+                } else {
+                    vec!["training_started".into(), outcome.kind().into()]
+                };
+                assert_eq!(events, expected, "wrong Bark lifecycle for {case}");
+            }
+            if case == "logging_fault" {
+                let received = receiver.requests()[1].at;
+                assert!(
+                    received.duration_since(started) < process_elapsed,
+                    "fault was delayed until process cleanup"
+                );
+            }
+            for request in receiver.requests() {
+                assert!(!request.body.to_string().contains("trigger console failure"));
+                assert!(!request.body.to_string().contains("secret-device-key"));
+            }
+            notifications.close().await;
+            outcome
         });
         let elapsed = started.elapsed();
         let unrelated_preserved = unrelated.as_mut().map(|child| {
@@ -324,6 +380,7 @@ while True:
             "environment_empty",
             "output",
             "failure",
+            "notification_failure",
             "signal_exit",
             "spawn_error",
             "prepare_error",
@@ -415,6 +472,11 @@ while True:
                     assert_eq!(fs::read(work.join("runs")).unwrap(), b"x");
                     assert_eq!(output(&records, "stdout"), b"before-failure");
                 }
+                "notification_failure" => {
+                    assert_eq!(result["exit"], 0);
+                    assert_eq!(result["kind"], "training_succeeded");
+                    assert_eq!(fs::read(work.join("runs")).unwrap(), b"x");
+                }
                 "signal_exit" => {
                     assert_eq!(result["exit"], 143);
                     assert_eq!(result["kind"], "training_failed");
@@ -466,7 +528,7 @@ while True:
                 assert_eq!(records.last().unwrap()["event"], "run_finished", "{case}");
                 assert_eq!(records.last().unwrap()["outcome"], result["kind"], "{case}");
             }
-            eprintln!("P4 scenario passed: {case}");
+            eprintln!("P4/P5 scenario passed: {case}");
         }
     }
 }

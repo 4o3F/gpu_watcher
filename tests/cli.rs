@@ -1,5 +1,9 @@
+#[path = "support/mod.rs"]
+mod support;
+
 #[cfg(test)]
 mod tests {
+    use super::support::{self, Reply, Server};
     use std::{fs, process::Command};
 
     const MINIMAL: &str = r#"
@@ -35,7 +39,15 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
     #[test]
     fn monitoring_phase_persists_tool_logs_without_starting_training() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("gpu-watcher.toml"), MINIMAL).unwrap();
+        let receiver = Server::new(vec![]);
+        fs::write(
+            temp.path().join("gpu-watcher.toml"),
+            MINIMAL.replace(
+                "https://bark.example.invalid/secret-device-key",
+                &receiver.url,
+            ),
+        )
+        .unwrap();
         let output = binary()
             .current_dir(temp.path())
             .args([
@@ -53,7 +65,12 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("configuration validated"));
-        assert!(stderr.contains("Bark notifications pending P5"));
+        let expected = if output.status.code() == Some(124) {
+            "wait_timed_out"
+        } else {
+            "tool_error"
+        };
+        assert_eq!(support::events(&receiver), [expected]);
         assert!(!stderr.contains("secret-device-key"));
         assert!(!temp.path().join("training-started").exists());
         let log = fs::read_to_string(temp.path().join("logs/tool/watcher.jsonl")).unwrap();
@@ -79,7 +96,15 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
         let settings = tempfile::tempdir().unwrap();
         fs::write(work.path().join("gpu-watcher.toml"), "not valid TOML").unwrap();
         let config = settings.path().join("custom.toml");
-        fs::write(&config, MINIMAL).unwrap();
+        let receiver = Server::new(vec![]);
+        fs::write(
+            &config,
+            MINIMAL.replace(
+                "https://bark.example.invalid/secret-device-key",
+                &receiver.url,
+            ),
+        )
+        .unwrap();
         let output = binary()
             .current_dir(work.path())
             .arg("--config")
@@ -144,7 +169,15 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
     #[test]
     fn logging_initialization_failure_stops_before_gpu_wait_or_training() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("gpu-watcher.toml"), MINIMAL).unwrap();
+        let receiver = Server::new(vec![]);
+        fs::write(
+            temp.path().join("gpu-watcher.toml"),
+            MINIMAL.replace(
+                "https://bark.example.invalid/secret-device-key",
+                &receiver.url,
+            ),
+        )
+        .unwrap();
         fs::write(temp.path().join("logs"), "preserve this file").unwrap();
         let output = binary()
             .current_dir(temp.path())
@@ -154,6 +187,13 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("initialize tool log"));
+        assert_eq!(support::events(&receiver), ["tool_error"]);
+        assert!(
+            receiver.requests()[0].body["body"]
+                .as_str()
+                .unwrap()
+                .contains("cannot initialize tool logging")
+        );
         assert!(!stderr.contains("configuration validated"));
         assert!(!stderr.contains("secret-device-key"));
         assert!(!temp.path().join("must-not-run").exists());
@@ -161,5 +201,43 @@ bark_urls = ["https://bark.example.invalid/secret-device-key"]
             fs::read_to_string(temp.path().join("logs")).unwrap(),
             "preserve this file"
         );
+    }
+
+    #[test]
+    fn http_failure_diagnostics_are_logged_without_endpoint_or_response_secrets() {
+        let receiver = Server::new(vec![
+            Reply {
+                status: 503,
+                body: "secret-device-key".into(),
+                ..Reply::default()
+            };
+            2
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("gpu-watcher.toml"),
+            MINIMAL.replace(
+                "https://bark.example.invalid/secret-device-key",
+                &receiver.url,
+            ),
+        )
+        .unwrap();
+        let output = binary()
+            .current_dir(temp.path())
+            .args(["--", "sh", "-c", "touch must-not-run"])
+            .output()
+            .unwrap();
+        assert!(matches!(output.status.code(), Some(1 | 2 | 124)));
+        assert_eq!(receiver.requests().len(), 2);
+        let log = fs::read_to_string(temp.path().join("logs/tool/watcher.jsonl")).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for diagnostic in [log.as_str(), stderr.as_ref()] {
+            assert!(
+                diagnostic.contains("Bark endpoint 1 failed after 2 attempt(s): HTTP status 503")
+            );
+            assert!(!diagnostic.contains("secret-device-key"));
+            assert!(!diagnostic.contains(&receiver.url));
+        }
+        assert!(!temp.path().join("must-not-run").exists());
     }
 }

@@ -22,6 +22,7 @@ use crate::{
     config::ProcessConfig,
     gpu::GpuSnapshot,
     logging::{LogFailure, LoggingHandle, OutputStream, TrainingLog, stderr_fallback},
+    notifications::Notifications,
     outcome::{CancelSignal, RunOutcome},
 };
 
@@ -147,10 +148,12 @@ async fn finish(
     logging: &LoggingHandle,
     outcome: RunOutcome,
     elapsed: Duration,
+    notifications: &mut Notifications,
 ) -> RunOutcome {
     match log.finish_async(outcome, elapsed).await {
         Ok(()) => outcome,
         Err(error) => {
+            notifications.fault("cannot finalize training logs");
             report(logging, error.to_string()).await;
             RunOutcome::ToolError
         }
@@ -173,11 +176,27 @@ pub async fn run_training(
     settings: &ProcessConfig,
     logging: LoggingHandle,
     cancelled: impl Future<Output = CancelSignal>,
+    notifications: &mut Notifications,
+) -> RunOutcome {
+    notifications.selected(&gpus);
+    let outcome = supervise(args, gpus, cwd, settings, logging, cancelled, notifications).await;
+    notifications.complete(outcome);
+    outcome
+}
+
+async fn supervise(
+    args: &[OsString],
+    gpus: Vec<GpuSnapshot>,
+    cwd: &Path,
+    settings: &ProcessConfig,
+    logging: LoggingHandle,
+    cancelled: impl Future<Output = CancelSignal>,
+    notifications: &mut Notifications,
 ) -> RunOutcome {
     tokio::pin!(cancelled);
     tokio::select! {
         biased;
-        error = logging.failed() => { stderr_fallback(error); return RunOutcome::ToolError; }
+        error = logging.failed() => { notifications.fault("logging failed before training launch"); stderr_fallback(error); return RunOutcome::ToolError; }
         signal = &mut cancelled => return RunOutcome::Cancelled(signal),
         () = ready(()) => {}
     }
@@ -185,6 +204,7 @@ pub async fn run_training(
     let mut command = match command(args, &gpus, cwd, python_unbuffered.as_deref()) {
         Ok(command) => command,
         Err(error) => {
+            notifications.fault("cannot construct training command");
             report(&logging, error.to_string()).await;
             return RunOutcome::ToolError;
         }
@@ -192,6 +212,7 @@ pub async fn run_training(
     if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some()
         && let Err(error) = logging.event(|| tracing::info!(target: "gpu_watcher::process", event = "cuda_override", "using selected GPUs instead of inherited CUDA_VISIBLE_DEVICES")).await
     {
+        notifications.fault("cannot log training environment setup");
         stderr_fallback(error);
         return RunOutcome::ToolError;
     }
@@ -201,34 +222,52 @@ pub async fn run_training(
     {
         Ok(log) => log,
         Err(error) => {
+            notifications.fault("cannot prepare training log directory");
             stderr_fallback(error);
             return RunOutcome::ToolError;
         }
     };
     tokio::select! {
         biased;
-        error = logging.failed() => { stderr_fallback(error); return RunOutcome::ToolError; }
-        signal = &mut cancelled => return finish(&log, &logging, RunOutcome::Cancelled(signal), Duration::ZERO).await,
+        error = logging.failed() => { notifications.fault("logging failed before training launch"); stderr_fallback(error); return RunOutcome::ToolError; }
+        signal = &mut cancelled => return finish(&log, &logging, RunOutcome::Cancelled(signal), Duration::ZERO, notifications).await,
         () = ready(()) => {}
     }
     let scope = match linux::ChildScope::enter() {
         Ok(scope) => scope,
         Err(error) => {
+            notifications.fault("cannot establish training process ownership");
             report(
                 &logging,
                 format!("cannot own training process tree: {error}"),
             )
             .await;
-            return finish(&log, &logging, RunOutcome::ToolError, Duration::ZERO).await;
+            return finish(
+                &log,
+                &logging,
+                RunOutcome::ToolError,
+                Duration::ZERO,
+                notifications,
+            )
+            .await;
         }
     };
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
+            notifications.fault("cannot start training command");
             report(&logging, format!("cannot start training: {error}")).await;
-            return finish(&log, &logging, RunOutcome::ToolError, Duration::ZERO).await;
+            return finish(
+                &log,
+                &logging,
+                RunOutcome::ToolError,
+                Duration::ZERO,
+                notifications,
+            )
+            .await;
         }
     };
+    notifications.started();
     let pid = child.id().expect("new child has not been reaped") as libc::pid_t;
     let mut child = OwnedChild {
         child,
@@ -240,6 +279,7 @@ pub async fn run_training(
     let mut diagnostic = None;
     let mut stop = None;
     if let Err(error) = log.record_started(pid as u32) {
+        notifications.fault("cannot record training start in the log");
         stderr_fallback(&error);
         diagnostic = Some(error.to_string());
         if let Err(error) = begin_stop(
@@ -337,6 +377,8 @@ pub async fn run_training(
             }
         }
         if let Some(message) = fault {
+            notifications
+                .fault("training supervision or output logging failed; stopping owned processes");
             if diagnostic.is_none() {
                 stderr_fallback(&message);
                 diagnostic = Some(message);
@@ -358,6 +400,7 @@ pub async fn run_training(
     let outcome = match child.child.wait().await {
         Ok(status) => stop.map_or(RunOutcome::Training(status), |stop| stop.outcome),
         Err(error) => {
+            notifications.fault("cannot reap training process");
             diagnostic.get_or_insert_with(|| format!("cannot reap training: {error}"));
             RunOutcome::ToolError
         }
@@ -366,7 +409,7 @@ pub async fn run_training(
     if let Some(message) = diagnostic {
         report(&logging, message).await;
     }
-    finish(&log, &logging, outcome, started.elapsed()).await
+    finish(&log, &logging, outcome, started.elapsed(), notifications).await
 }
 
 fn collect_children(root: libc::pid_t) -> io::Result<(Vec<libc::pid_t>, bool)> {
