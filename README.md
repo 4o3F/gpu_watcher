@@ -1,88 +1,55 @@
 # GPU Watcher
 
-Rust 编写的 Linux NVIDIA GPU 等待与训练监督工具。完整需求见 [RPD](docs/RPD.md)。
+Rust 编写的 Linux NVIDIA GPU 等待与训练监督工具：按 TOML 中的显存、利用率和卡数要求选择 GPU，设置 `CUDA_VISIBLE_DEVICES`，执行一次训练，并保存完整输出、发送异步 Bark 通知。
 
-**当前为已审核的 P5 阶段版本。** 已支持 GPU 等待、一次训练、进程监督、完整日志和异步 Bark 生命周期通知。实验室服务器上的真实训练及手机通知验收仍待 P7。
+**P1–P5 已提交，P6 文档与综合检查已获审核。** 本机 CPU 脚本、只读 GPU 和本地 HTTP 已验证；实验室真实训练、tmux 和手机通知到达仍待 P7。
 
-## 构建与检查
+## 快速开始
+
+在本项目目录安装，需要 Rust/Cargo 和系统 C/C++ 编译工具链：
 
 ```bash
-cargo build --locked
-cargo test --locked
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
+cargo install --path . --locked
+gpu-watcher --help
 ```
 
-当前仅支持 Linux，运行时需要可加载的 `libnvidia-ml.so.1`、GPU 访问权限和正常的 `/proc`。已在本机 WSL2、RTX 4060 Laptop GPU、驱动 616.92 上完成 NVML 读取与 CPU 脚本启动/取消验证；实验室服务器及真实模型训练验收仍待 P7。
-
-## 配置与调用
-
-将 [gpu-watcher.example.toml](gpu-watcher.example.toml) 复制为当前目录的 `gpu-watcher.toml`，修改所需卡数、每卡最低剩余显存和 Bark URL。资源要求持久化在文件中，不通过 CLI 逐次传入。
+运行机器需要 NVIDIA 驱动、可加载的 `libnvidia-ml.so.1`、GPU 查询权限和可用的 `/proc`。将 [示例配置](gpu-watcher.example.toml) 复制到训练目录为 `gpu-watcher.toml`，修改所需卡数、每卡空闲显存阈值和 Bark URL，再在已激活训练环境的 tmux 窗口中运行：
 
 ```bash
 gpu-watcher --name experiment-a -- python train.py
 gpu-watcher --config /srv/settings/gpu-watcher.toml --name experiment-b -- torchrun --nproc_per_node=2 train.py
 ```
 
-- `--` 是必需分隔符，之后的参数原样保留，不隐式调用 shell。
-- `--name` 可选，省略时使用训练命令的文件名。
-- 缺省读取 `./gpu-watcher.toml`；配置相对路径从调用工作目录解析。
-- 配置中的相对日志路径以配置文件所在目录为基准；训练保持调用工作目录。
-- 不配置 `gpu.devices` 表示全部 GPU；指定后只查询这些候选卡。设备不存在、重复编号、编号/UUID 指向同一卡或候选数不足均直接报错。
-- 候选范围按 TOML 解析，不受启动工具时已有的 `CUDA_VISIBLE_DEVICES` 限制。候选身份在启动时固定，采样按 UUID 查找。
-- 显存与利用率必须同时达标；所有候选卡本轮查询成功后，按剩余显存、利用率、编号依次排序，选择恰好所需数量。
-- `gpu.count` 和 `gpu.min_free_memory_mib` 必填；计算利用率上限默认 `10%`，轮询间隔默认 `1` 秒，等待超时默认不设置。
-- 字段拼写、类型、正数范围、单位换算和溢出会被检查。TOML 错误仅显示类别和位置，避免把含有 Bark 密钥的原文带入诊断。
+第二个示例要求配置 `gpu.count = 2`。`--` 后的命令参数原样传递，不隐式执行 shell；训练保留调用工作目录，配置中的相对日志路径以配置文件路径的父目录为基准。
 
-示例中的 2 张卡和 20 GiB 不是隐式默认值，应按训练实际需求修改。默认配置文件和日志目录已加入 Git 忽略规则。
+## 运行约定
 
-## 当前运行行为
+- 默认检查全部本机 GPU，也可通过 `gpu.devices` 限制候选范围。显存与利用率须同时达标，按剩余显存降序、利用率升序、物理编号升序选择恰好所需数量。
+- 首轮立即检查，默认每秒轮询；单轮达标便准备日志并启动。任一候选状态读取失败立即报错，不当作空闲，也不继续重试查询。
+- 仅观测和启动，不预留 GPU 或协调其他任务；一次调用只执行一次训练，失败不自动重试。
+- 为子进程设置选中 GPU 的 UUID 列表；未设置 `PYTHONUNBUFFERED` 时补充 `1`。stdin 继承，不提供 PTY，训练应非交互且保持前台。
+- stdout/stderr 经 tracing 实时转发，使用内置 formatter 保存 JSONL。每次训练独立目录，永不自动轮转或清理；工具日志默认每文件 10 MiB、总共 5 个。
+- `Ctrl-C` / SIGTERM 取消等待或停止训练；默认 30 秒后强杀残留后代。输出仍需排空并同步；日志故障会终止训练并报告工具故障。
+- Bark 覆盖开始、成功、失败、取消、工具故障和等待超时；端点并发、单端点 FIFO。单次请求最多 2 秒、最多重试一次，所有端点共享默认 5 秒最终收尾预算；通知失败不改变训练退出码。
 
-- 首轮立即采样，之后按间隔检查；慢查询不会重叠执行，也不会突发补跑全部漏掉的轮次。
-- 任一候选卡的必需状态读取失败，立即以工具故障退出；不把失败值当作零，也不重试查询。
-- 等待超时返回 `124`；等待中的 SIGINT / SIGTERM 分别返回 `130` / `143`。
-- 配置或候选范围错误返回 `2`；驱动/查询故障返回 `1`。
-- 达标后先建立可写且已同步的训练日志，再启动命令一次；不自动重试训练。
-- 按选卡顺序设置子进程 `CUDA_VISIBLE_DEVICES`；父环境未设置 `PYTHONUNBUFFERED` 时补充 `1`，其余环境继承。
-- 训练成功返回 `0`，普通非零退出码透传；用户取消返回 `130` / `143`，日志或监督故障返回 `1`。
-- 取消时向独立训练进程组转发信号，默认等待 30 秒，再强杀和回收本次训练后代；独立会话的孤儿 worker 也会回收。
-- 主命令应等待实际训练工作完成；若 launcher 先退出而留下运行中的 worker，工具清理残留并报告工具故障。
-- stdin 按原文件描述符继承，已验证文件输入；不提供 PTY/交互式终端作业控制，命令应非交互运行。
+完整的安装、tmux 操作、全部配置键、退出码、日志还原和故障排查见 [使用说明](docs/usage.md)。设计依据见 [RPD](docs/RPD.md)。
 
-## 日志
-
-- 常规工具事件通过 tracing 同时显示在终端，并写入 `<logging.directory>/tool/watcher.jsonl`。
-- JSONL 和普通终端文本均使用 `tracing-subscriber` 内置 formatter；任务名、运行 ID 和格式版本位于标准 `span` 对象内，事件字段位于顶层。
-- 工具日志按大小轮转，默认每文件 10 MiB，最多 5 个 JSONL 文件，包含当前文件；固定的 `watcher.lock` 用于进程间同步，不计入日志文件数量。
-- 共享工具日志目录的实例应使用相同轮转参数；需要不同保留策略时使用不同目录。
-- 训练日志组件为每次训练创建唯一目录，保存 `training.jsonl`；从不自动清理、截断或轮转训练文件。
-- stdout/stderr 经 tracing 转发，终端保留原始输出，文件补充时间、任务名、运行标识、来源流和序号。非 UTF-8 数据用 Base64 字段完整保存。
-- 读取片段有大小上限，无换行内容也会及时记录；缓冲区满时反压，不丢弃训练输出。
-- 创建、写入、轮转或最终同步失败会反馈给监督入口，命令以工具故障退出；日志未初始化或已经损坏时使用 stderr 兜底。
-
-只有成功创建子进程才记录 `run_started`。主进程结束后仍排空 stdout/stderr，回收后代并同步日志；退出码零也不能遮盖日志故障。日志失败时先停止训练，再走不依赖 logger 的诊断路径。
-
-## Bark 通知
-
-- 向每个完整 Bark URL 发送 JSON POST，覆盖开始、成功、失败、取消、工具故障和等待超时。
-- 消息包含任务名、GPU 编号/UUID、阶段、时间/耗时和结果；不包含主机名、完整命令、环境或训练输出。
-- 只有子进程创建成功才发送开始通知；通知请求不会阻塞训练启动。各端点并发，同一端点按事件顺序发送。
-- 每次请求最多 2 秒，传输错误、HTTP 429 或 5xx 最多重试一次，间隔 250 ms；其余 HTTP 错误或无效 Bark 响应直接记录失败。不跟随重定向。
-- 所有端点共享 `notifications.shutdown_grace_secs` 收尾预算，默认 5 秒；超时取消未完成请求。通知失败不改变训练退出码。
-- 日志未能初始化或运行中损坏时，仍尝试提交故障通知；无法解析配置或建立异步运行时则仅能 stderr 报错。
-- HTTP 诊断只保留端点序号、尝试次数和错误类别，在任务收尾时统一写入 tracing；日志不可用则走 stderr。响应正文和 URL 不进入诊断。
-- 训练结果通知在训练日志完成后入队。若工具日志最后关闭时再报错，将返回工具故障，并用同一收尾预算的剩余时间尝试补发故障更正。
-
-通知采用有限重试，响应丢失时可能重复送达；HTTP/Bark 响应成功也不等于手机已展示。
-
-普通测试不要求 GPU，进程场景需要系统 `python3`，通知测试需要允许绑定本地回环端口。需要 GPU 权限的集成验证单独执行：
+## 开发检查
 
 ```bash
-cargo test --locked --offline --test nvml_live -- --ignored --nocapture
+bash scripts/check.sh
 ```
 
-该测试只读 GPU，执行临时 CPU 脚本并向测试自己的进程发送信号；通知只发往测试自身的本地 HTTP 接收器，不使用真实 Bark 端点，不运行深度学习或分配 GPU 显存。
+该入口依次执行 fmt、Clippy、普通测试和 release 构建，不运行被忽略的真实 GPU 测试。测试需要系统 `python3` 和本地回环端口权限；所有通知都发往测试自己的接收器。已缓存依赖时可使用 `CARGO_NET_OFFLINE=true bash scripts/check.sh`。
+
+独立执行只读 GPU 集成验证：
+
+```bash
+cargo test --locked --test nvml_live -- --ignored --nocapture
+```
+
+该组只查询 GPU、运行临时 CPU 脚本和发送本地 HTTP 请求，不运行深度学习、不分配 GPU 显存。检查层次与 AC-01–AC-20 证据见 [验证说明](docs/validation.md)。
 
 ## 阶段追踪
 
-实施顺序与验收依据见 [RPD 第 12 节](docs/RPD.md#12-实施与交付追踪)。P1/P2/P3/P4 已分别提交为 `1b3b2f2`、`1aa8bd4`、`6f5c012`、`2ea1ef6`。[P5 阶段记录](docs/phases/P5.md) 列明通知实现、验证和边界；P5 已获审核，按用户要求提交后开始 P6。
+P1–P5 提交分别为 `1b3b2f2`、`1aa8bd4`、`6f5c012`、`2ea1ef6`、`6e5d43a`。[P6 阶段记录](docs/phases/P6.md) 列明本次交付与验证；P6 已获审核，按用户要求提交后开始 P7。

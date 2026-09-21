@@ -1,30 +1,38 @@
-# Copy to gpu-watcher.toml and adjust the resource requirements and Bark endpoint.
-# The GPU count and memory below are examples, not implicit defaults.
+# 复制到训练工作目录的 gpu-watcher.toml，并修改资源要求和 Bark 端点。
+# count 和 min_free_memory_mib 必填；下面的 2 卡、20 GiB 是示例，不是默认值。
 [gpu]
 count = 2
+# 每张卡均须至少有这么多空闲显存；1 MiB = 1,048,576 字节。
 min_free_memory_mib = 20480
+# GPU 计算利用率上限，整数 0..100；与显存阈值同时满足，均包含等号。
 max_utilization_percent = 10
-# Omit devices to inspect all local GPUs. An explicit empty list is invalid.
+# 省略 devices 时检查全部本机 GPU，[] 无效；指定后只检查这些卡。
+# 使用物理编号或完整 GPU UUID，不能重复指向同一卡；候选数须 >= count。
 # devices = [0, 2]
 # devices = ["GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"]
 
 [watch]
 poll_interval_secs = 1
-# Omit timeout_secs to wait indefinitely.
+# 时间字段均为正数秒，支持小数。省略 timeout_secs 时无限等待。
+# 此期限只约束 GPU 等待（含初始化），不限制训练时长。
 # timeout_secs = 3600
 
 [process]
+# 取消/故障时先发信号，宽限期后强杀本次训练仍存活的后代。
 termination_grace_secs = 30
 
 [logging]
-# Relative to this configuration file's directory, not the training working directory.
+# 相对路径以本配置文件路径的父目录为基准；训练仍使用调用工作目录。
 directory = "logs"
 
 [logging.tool]
 max_file_size_mib = 10
-# Includes the current file. Training logs are not rotated or deleted.
+# 包含当前文件；默认工具日志总预算 50 MiB。训练日志不轮转、不自动删除。
 max_files = 5
 
 [notifications]
+# 必填且至少一个完整 HTTP(S) 端点；可用逗号分隔多个 URL。
+# 先替换占位 key 再运行；工具不会发送预检请求。
 bark_urls = ["https://api.day.app/REPLACE_WITH_YOUR_KEY"]
+# 所有端点共享的最终通知收尾预算，不按端点累加；发送失败不改训练结果。
 shutdown_grace_secs = 5
