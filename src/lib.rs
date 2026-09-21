@@ -1,0 +1,8 @@
+//! Shared implementation modules for the GPU Watcher executable.
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("GPU Watcher currently supports Linux only");
+
+pub mod cli;
+pub mod config;
+pub mod outcome;

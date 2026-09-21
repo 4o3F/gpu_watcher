@@ -1,0 +1,30 @@
+# Copy to gpu-watcher.toml and adjust the resource requirements and Bark endpoint.
+# The GPU count and memory below are examples, not implicit defaults.
+[gpu]
+count = 2
+min_free_memory_mib = 20480
+max_utilization_percent = 10
+# Omit devices to inspect all local GPUs. An explicit empty list is invalid.
+# devices = [0, 2]
+# devices = ["GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"]
+
+[watch]
+poll_interval_secs = 1
+# Omit timeout_secs to wait indefinitely.
+# timeout_secs = 3600
+
+[process]
+termination_grace_secs = 30
+
+[logging]
+# Relative to this configuration file's directory, not the training working directory.
+directory = "logs"
+
+[logging.tool]
+max_file_size_mib = 10
+# Includes the current file. Training logs are not rotated or deleted.
+max_files = 5
+
+[notifications]
+bark_urls = ["https://api.day.app/REPLACE_WITH_YOUR_KEY"]
+shutdown_grace_secs = 5
