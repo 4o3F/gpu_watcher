@@ -26,6 +26,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 struct Notice {
     title: String,
     body: String,
+    level: &'static str,
 }
 
 enum Command {
@@ -243,6 +244,7 @@ impl Notifications {
             .unwrap_or_default();
         let notice = Arc::new(Notice {
             title: format!("{}: {title}", self.task),
+            level: "timeSensitive",
             body: format!(
                 "event: {event}\ntask: {}\nphase: {}\nGPUs: {}\nrequirements: {}\nwatcher started: {}\ntime: {}\nelapsed seconds: {:.3}{training}\nreason: {reason}",
                 self.task,

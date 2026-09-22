@@ -62,7 +62,8 @@ mod tests {
                     .to_lowercase()
                     .contains("content-type: application/json")
             );
-            assert_eq!(request.body.as_object().unwrap().len(), 2);
+            assert_eq!(request.body.as_object().unwrap().len(), 3);
+            assert_eq!(request.body["level"], "timeSensitive");
             assert!(request.body["title"].as_str().unwrap().contains("实验 A"));
             let body = request.body["body"].as_str().unwrap();
             assert!(body.contains("3 (GPU-selected)"));
@@ -107,6 +108,7 @@ mod tests {
             notifications.settle().await;
             assert_eq!(support::events(&server), [event]);
             let requests = server.requests();
+            assert_eq!(requests[0].body["level"], "timeSensitive");
             let body = requests[0].body["body"].as_str().unwrap();
             assert!(body.contains(reason), "{body}");
             assert!(body.contains(

@@ -30,7 +30,7 @@ gpu-watcher --config /srv/settings/gpu-watcher.toml --name experiment-b -- torch
 - 为子进程设置选中 GPU 的 UUID 列表；未设置 `PYTHONUNBUFFERED` 时补充 `1`。stdin 继承，不提供 PTY，训练应非交互且保持前台。
 - stdout/stderr 经 tracing 实时转发，使用内置 formatter 保存 JSONL。每次训练独立目录，永不自动轮转或清理；工具日志默认每文件 10 MiB、总共 5 个。
 - `Ctrl-C` / SIGTERM 取消等待或停止训练；默认 30 秒后强杀残留后代。输出仍需排空并同步；日志故障会终止训练并报告工具故障。
-- Bark 覆盖开始、成功、失败、取消、工具故障和等待超时；端点并发、单端点 FIFO。单次请求最多 2 秒、最多重试一次，所有端点共享默认 5 秒最终收尾预算；通知失败不改变训练退出码。
+- Bark 通知统一使用 `timeSensitive` 级别，覆盖开始、成功、失败、取消、工具故障和等待超时；端点并发、单端点 FIFO。单次请求最多 2 秒、最多重试一次，所有端点共享默认 5 秒最终收尾预算；通知失败不改变训练退出码。
 
 完整的安装、tmux 操作、全部配置键、退出码、日志还原和故障排查见 [使用说明](docs/usage.md)。设计依据见 [RPD](docs/RPD.md)。
 
