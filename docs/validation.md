@@ -30,7 +30,7 @@ cargo build --release --locked
 
 工作流先执行 `bash scripts/check-glibc.sh target/x86_64-unknown-linux-gnu/release/gpu-watcher 2.17`，检查 ELF 中所需 glibc 版本不超过 `2.17`，再在运行器上执行 `--version` / `--help`。随后将产物目录只读挂载到 Ubuntu 18.04 容器（glibc 2.27），执行相同的启动检查，并运行 `ldd`；动态依赖包含 `not found` 时检查失败。普通测试仍使用上面的本地检查入口。该工作流只验证构建与启动，不访问 GPU 或发送 Bark。
 
-旧版 Ubuntu 24.04 原生构建产物引用 `GLIBC_2.38`/`GLIBC_2.39`，曾在 Ubuntu 22.04 复现启动失败。此前的 Ubuntu 22.04 容器构建产物最高需求为 `GLIBC_2.34`，已通过该用户态内的启动和动态依赖检查。当前改用 cargo-zigbuild 将兼容基线降至 `2.17`；新工作流的 GitHub 端构建与 Ubuntu 18.04 容器检查结果需在运行后确认。
+旧版 Ubuntu 24.04 原生构建产物引用 `GLIBC_2.38`/`GLIBC_2.39`，曾在 Ubuntu 22.04 复现启动失败。此前的 Ubuntu 22.04 容器构建产物最高需求为 `GLIBC_2.34`，已通过该用户态内的启动和动态依赖检查。当前改用 cargo-zigbuild 将兼容基线降至 `2.17`。2026-12-10 的 Actions 运行 48455156980 通过：最高需求 GLIBC_2.17，Ubuntu 18.04 容器内启动成功且无缺失依赖；该产物已在实验室服务器（Ubuntu 22.04）上以真实 NVML 和 torch 复跑预热模式单卡场景并通过。
 
 ## GPU 集成检查
 
@@ -74,7 +74,8 @@ cargo test --locked --test nvml_live -- --ignored --nocapture
 | AC-24 | Python `test_silent_watcher_never_keeps_memory_beyond_hold_timeout`、abort/断开测试；控制器端预留回复期限 | 训练侧与控制器侧时限分别验证；真实显存释放见 AC-28 |
 | AC-25 | warm `early_exit`、`fatal_cuda_initialized`、`never_checks_in`、`layout_mismatch` | 工具故障 / 配置错误、只有一代、报到前不访问 GPU、进程树回收 |
 | AC-26 | warm `cancel_while_waiting`、`wait_timeout`；全部场景检查 worker（含独立会话后代）回收与私有目录删除 | Linux 进程组集成 |
-| AC-27 | Python 19 项测试（两种写法、单独运行不做任何事、写入不缓冲）；warm 场景验证 `PYTHONPATH` 注入并保留继承值 | `-I`/`-E` 失败提示由文档说明；DataLoader spawn 兼容性见 AC-28 |
+| AC-27 | Python 19 项测试（两种写法、单独运行不做任何事、写入不缓冲）；warm 场景验证 `PYTHONPATH` 注入并保留继承值 | `-I`/`-E` 失败提示由文档说明；DataLoader spawn 兼容性已在 AC-28 实验室验收中通过 |
+| AC-28 | [P8.3 记录](phases/P8.md#p83实验室验收ac-28) | 实验室服务器（8×RTX 4090）上以 release 二进制和真实 torch 验证：写法 1 单卡、写法 2 加 DataLoader spawn、torchrun 两卡 DDP；预热与等卡并行，选卡到全部预留完成 ≤ 0.39 s，训练期间未新增显存段，无残留进程或目录。整组重建未在真实 GPU 上复现，由自动化测试覆盖 |
 
 ## 原 P7 现场验收范围
 
