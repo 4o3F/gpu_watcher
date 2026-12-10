@@ -1,3 +1,5 @@
 /target/
 /gpu-watcher.toml
 /logs/
+.ccg/
+__pycache__/

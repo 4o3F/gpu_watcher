@@ -1,0 +1,8 @@
+{"type":"hello","generation":"3f6c1a2e9b7d4c58","rank":1,"local_rank":1,"local_world_size":2,"pid":4242,"ready_secs":36.61}
+{"type":"go","uuids":["GPU-5d068116-5349-ca98-33bd-1410c5688c38","GPU-41bbcd14-45e9-1445-c40f-18cddf1f11f9"],"reserve_mib":2048,"small_pool_mib":256,"hold_timeout_secs":120.0}
+{"type":"reserved","secs":0.855,"reserved_bytes":2415919104}
+{"type":"failed","kind":"oom","message":"CUDA out of memory. Tried to allocate 2.00 GiB"}
+{"type":"failed","kind":"cuda_error","message":"AcceleratorError: CUDA error: unspecified launch failure"}
+{"type":"failed","kind":"fatal","message":"CUDA was initialised before acquire(); GPUs can no longer be assigned"}
+{"type":"run"}
+{"type":"abort"}

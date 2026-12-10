@@ -36,3 +36,14 @@ max_files = 5
 bark_urls = ["https://api.day.app/REPLACE_WITH_YOUR_KEY"]
 # 所有端点共享的最终通知收尾预算，不按端点累加；发送失败不改训练结果。
 shutdown_grace_secs = 5
+
+# 可选：预热占卡模式（见 docs/warm-mode.md）。存在 [warm] 段即启用：命令在等卡期间启动并预热，
+# 选卡后由训练进程自己预留显存。训练代码需调用 gpu_watcher_boot.acquire()，
+# 或用 `python -m gpu_watcher_boot train.py` 包装入口。
+# [warm]
+# 每卡预留显存，须满足 reserve_memory_mib + small_pool_mib < min_free_memory_mib；默认 min_free_memory_mib - 1024。
+# reserve_memory_mib = 19456
+# small_pool_mib = 256
+# prewarm_modules = ["torch"]
+# checkin_timeout_secs = 900
+# hold_timeout_secs = 120
