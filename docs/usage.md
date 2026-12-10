@@ -105,6 +105,12 @@ stdin 按原文件描述符继承；工具不提供 PTY 或交互式作业控制
 | `logging.tool.max_files` | `5` | 工具日志文件总数，包含当前文件，正整数 |
 | `notifications.bark_urls` | 必填 | 至少一个完整 HTTP(S) Bark 端点，例如 `https://api.day.app/<key>`；支持多个端点 |
 | `notifications.shutdown_grace_secs` | `5` | 所有端点共同的最终通知收尾预算，正数秒 |
+| `warm` | 省略时不启用 | 存在 `[warm]` 段即启用预热占卡模式，见下节 |
+| `warm.reserve_memory_mib` | `gpu.min_free_memory_mib - 1024` | 每卡由训练进程预留的显存，正整数 MiB；`min_free_memory_mib ≤ 1024` 时必须显式填写 |
+| `warm.small_pool_mib` | `256` | 每卡额外预留给 PyTorch 小块池（单次 ≤ 1 MiB）的显存，非负整数；须满足 `reserve_memory_mib + small_pool_mib < min_free_memory_mib` |
+| `warm.prewarm_modules` | `["torch"]` | `-m gpu_watcher_boot` 写法在报到前导入的模块；点分 Python 模块名，可为空数组 |
+| `warm.checkin_timeout_secs` | `900` | 每一代启动后，全部 worker 必须在此时间内报到，正数秒 |
+| `warm.hold_timeout_secs` | `120` | 持有显存后双方等待对方的上限，正数秒 |
 
 实际候选卡必须存在；同一卡的编号和 UUID 同时列出也算重复。候选数少于 `gpu.count` 会立即报错，不会一直等待。配置未指定候选时不受父进程 `CUDA_VISIBLE_DEVICES` 限制；指定候选时只检查这些卡。
 
@@ -113,6 +119,49 @@ stdin 按原文件描述符继承；工具不提供 PTY 或交互式作业控制
 选卡 UUID 按选择顺序写入子进程 `CUDA_VISIBLE_DEVICES`。例如物理卡 3、1 被选中后，训练使用其可见列表中的逻辑编号 0、1，不能继续把物理编号当作训练设备编号。[CUDA 设备编号规则](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices)
 
 训练 cwd 始终是启动工具的目录。例如从 `/srv/train-a` 使用 `/srv/settings/watch.toml` 且 `logging.directory = "logs"`，训练仍在 `/srv/train-a`，日志位于 `/srv/settings/logs`。建议使用配置绝对路径消除调用位置歧义。
+
+## 预热占卡模式
+
+默认模式在选中 GPU 后才启动训练命令，Python 启动和 `import torch` 期间，卡可能被他人占用。在配置中加入 `[warm]` 段后，工具改为：
+
+1. 立即启动训练命令，此时子进程的 `CUDA_VISIBLE_DEVICES` 为空字符串，看不到任何 GPU；
+2. 训练进程完成导入等准备后，通过 `gpu_watcher_boot` 向工具报到；
+3. 全部进程报到后，工具才按常规阈值和排序选卡，并把同一份 UUID 列表发给所有进程；
+4. 每个进程设置可见设备，在 PyTorch 缓存分配器中预留显存，再向工具确认；
+5. 全部确认后放行，训练继续执行。任一进程预留失败（例如卡在这期间被占用）时，工具结束整棵进程树，重新启动命令（新的一代）并继续等卡。
+
+`gpu_watcher_boot` 是工具内嵌的纯 Python 模块（只依赖标准库和 torch），运行时自动加入子进程 `PYTHONPATH` 的最前面，训练环境无需安装。有两种写法：
+
+```python
+# 写法 1：在自己的训练代码中调用（推荐）
+import torch, gpu_watcher_boot
+dataset = build_dataset()        # 不使用 CUDA 的准备工作放在前面，与等卡并行
+model = build_model()
+gpu_watcher_boot.acquire()       # 阻塞到 GPU 已分配、显存已预留
+model.cuda()
+```
+
+```bash
+gpu-watcher --name exp -- python train.py
+gpu-watcher --name exp -- torchrun --nproc-per-node=2 train.py
+
+# 写法 2：不修改代码，包装原入口（适合第三方仓库）
+gpu-watcher --name exp -- python -m gpu_watcher_boot train.py --lr 1e-4
+gpu-watcher --name exp -- python -m gpu_watcher_boot -m llamafactory.cli train cfg.yaml
+gpu-watcher --name exp -- torchrun --nproc-per-node=2 -m gpu_watcher_boot train.py
+```
+
+注意事项：
+
+- 不在 gpu-watcher 下运行时，`acquire()` 什么也不做，脚本可照常单独运行。
+- 写法 1 中 `acquire()` 之前的代码会在每一代重新执行，必须可重复执行，且不得使用 CUDA；`acquire()` 检测到 torch 已初始化 CUDA 会报错退出且不重试。
+- 进程布局只能是一个进程使用全部选中卡（`LOCAL_WORLD_SIZE` 未设置或为 1），或每张卡一个进程（`LOCAL_WORLD_SIZE == gpu.count`，按 `LOCAL_RANK` 使用 `cuda:LOCAL_RANK`）。
+- 预留覆盖默认 stream 上的大块分配和小块池；在其他 stream 上分配或调用 `torch.cuda.empty_cache()` 时，PyTorch 会先释放缓存再重新申请，期间可能失去这部分显存。NCCL、CUDA context 等不经过 PyTorch 分配器的显存不在预留之内，默认预留量为此留出 1024 MiB。
+- 使用 `python -I` / `-E` 会忽略 `PYTHONPATH`，模块无法导入，表现为报到前进程退出。
+- 进程在 `warm.checkin_timeout_secs` 内未报到、预热阶段自行退出、或报告不可重试错误时，按工具故障结束（退出码 1），不重试。`watch.timeout_secs` 计时到放行为止，包含所有代。
+- "训练开始"通知和训练日志中的 `run_started` 在放行时产生；每一代启动记为 `warm_generation_started`，放行前的输出也保存在同一份训练日志中。
+
+设计细节见 [warm-mode.md](warm-mode.md)。
 
 ## 查阅日志
 

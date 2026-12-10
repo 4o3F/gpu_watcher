@@ -16,12 +16,13 @@ bash scripts/check.sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
+python3 -m unittest discover -s python/tests
 cargo build --release --locked
 ```
 
 任何一步失败即非零退出，锁文件不自动更新。离线且已缓存依赖时使用 `CARGO_NET_OFFLINE=true bash scripts/check.sh`。缺依赖、禁止监听端口、缺少 Python/C 编译器等环境错误需先处理，不能当作验证通过。
 
-普通套件不要求 GPU。[进程测试](../tests/process.rs) 在独立子进程中验证 subreaper、信号和进程树，避免测试进程本身被取消或误回收；[HTTP 接收器](../tests/support/mod.rs) 只使用本地端口，不读取用户的真实 Bark 配置。
+普通套件不要求 GPU。[预热模式测试](../tests/warm.rs) 同样按场景使用独立子进程，以假 GPU 数据源、[假 torch](../tests/fixtures/fake_torch/torch/__init__.py) 和真实的内嵌 `gpu_watcher_boot` 端到端运行；[Python 测试](../python/tests/test_gpu_watcher_boot.py) 以模拟控制器验证训练侧协议。[进程测试](../tests/process.rs) 在独立子进程中验证 subreaper、信号和进程树，避免测试进程本身被取消或误回收；[HTTP 接收器](../tests/support/mod.rs) 只使用本地端口，不读取用户的真实 Bark 配置。
 
 ## GitHub Actions 二进制构建
 
@@ -67,6 +68,13 @@ cargo test --locked --test nvml_live -- --ignored --nocapture
 | AC-18 | [结果测试](../src/outcome.rs)；进程 failure / signal_exit / 取消；日志最终 sync 故障 | 结果分类、退出码、尾部输出和训练日志独立记录；磁盘已损坏时不保证最后记录可落盘 |
 | AC-19 | 配置 `protects_secrets_in_parse_errors_debug_output_and_error_sources`；通知传输/HTTP 错误、重定向与恶意正文；CLI `http_failure_diagnostics_are_logged_without_endpoint_or_response_secrets` | 配置、网络错误边界和 tracing 诊断；不发送真实 key 进行测试 |
 | AC-20 | 按用户决定免执行，未验证 | Linux 实验室服务器、SSH/tmux、真实 CUDA 训练和手机 Bark 到达；不标为通过 |
+| AC-21 | [warm 测试](../tests/warm.rs) `single_ok`（放行前 `CUDA_VISIBLE_DEVICES` 为空、放行后为所选 UUID）；默认模式全部既有测试未改动且通过 | 子进程集成；假 GPU |
+| AC-22 | warm `torchrun_like_ok`、`single_process_multi_gpu`、`gpus_ready_late`（报到前不采样 GPU）；[warm.rs](../src/warm.rs) 协议测试 | 每 rank 设备与共享 UUID 列表经假 torch 日志验证；真实 CUDA 见 AC-28 |
+| AC-23 | warm `retry_then_ok`、`torchrun_like_retry`（启动器先结束整组的竞态）；Python abort/失败测试 | 两代独立代号、训练代码只执行一次、只发一次开始通知 |
+| AC-24 | Python `test_silent_watcher_never_keeps_memory_beyond_hold_timeout`、abort/断开测试；控制器端预留回复期限 | 训练侧与控制器侧时限分别验证；真实显存释放见 AC-28 |
+| AC-25 | warm `early_exit`、`fatal_cuda_initialized`、`never_checks_in`、`layout_mismatch` | 工具故障 / 配置错误、只有一代、报到前不访问 GPU、进程树回收 |
+| AC-26 | warm `cancel_while_waiting`、`wait_timeout`；全部场景检查 worker（含独立会话后代）回收与私有目录删除 | Linux 进程组集成 |
+| AC-27 | Python 19 项测试（两种写法、单独运行不做任何事、写入不缓冲）；warm 场景验证 `PYTHONPATH` 注入并保留继承值 | `-I`/`-E` 失败提示由文档说明；DataLoader spawn 兼容性见 AC-28 |
 
 ## 原 P7 现场验收范围
 

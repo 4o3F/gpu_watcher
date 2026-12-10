@@ -8,6 +8,7 @@ of hanging it.
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,40 +23,7 @@ STEP_TIMEOUT = 10.0
 EXIT_RECYCLE = 75
 UUIDS = ["GPU-5d068116-5349-ca98-33bd-1410c5688c38", "GPU-41bbcd14-45e9-1445-c40f-18cddf1f11f9"]
 
-FAKE_TORCH = textwrap.dedent('''
-    import json, os
-    uint8 = "uint8"
-
-    class OutOfMemoryError(RuntimeError):
-        pass
-
-    def _log(*event):
-        with open(os.environ["FAKE_TORCH_LOG"], "a") as log:
-            log.write(json.dumps(event) + "\\n")
-
-    class device(object):
-        def __init__(self, kind, index):
-            self.type, self.index = kind, index
-
-    def empty(size, dtype=None, device=None):
-        if os.environ.get("FAKE_TORCH_OOM"):
-            raise OutOfMemoryError("CUDA out of memory (fake)")
-        _log("empty", size, device.index)
-        return object()
-
-    class _Cuda(object):
-        OutOfMemoryError = OutOfMemoryError
-        def is_initialized(self):
-            return bool(os.environ.get("FAKE_TORCH_CUDA_INITIALIZED"))
-        def set_device(self, index):
-            _log("set_device", index, os.environ.get("CUDA_VISIBLE_DEVICES"))
-        def synchronize(self, target=None):
-            _log("synchronize", target.index)
-        def memory_reserved(self, index):
-            return 3 << 20
-
-    cuda = _Cuda()
-''')
+FAKE_TORCH_DIR = os.path.join(os.path.dirname(MODULE_DIR), "tests", "fixtures", "fake_torch", "torch")
 
 ACQUIRE_ONCE = "import gpu_watcher_boot as b; print('LEASE', b.acquire(), flush=True)"
 
@@ -73,9 +41,7 @@ class Harness(object):
     def __init__(self, case):
         self.case = case
         self.dir = tempfile.mkdtemp(prefix="gw-boot-test-")
-        os.makedirs(os.path.join(self.dir, "torch"))
-        with open(os.path.join(self.dir, "torch", "__init__.py"), "w") as fake:
-            fake.write(FAKE_TORCH)
+        shutil.copytree(FAKE_TORCH_DIR, os.path.join(self.dir, "torch"))
         self.log = os.path.join(self.dir, "torch.log")
         self.path = os.path.join(self.dir, "gw.sock")
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
