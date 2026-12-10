@@ -352,13 +352,7 @@ impl LoggingHandle {
         log.record_event(|sequence| {
             tracing::info!(target: TRAINING_TARGET, event = "run_prepared", sequence, cwd = %cwd.display(), "training log prepared");
         })?;
-        for gpu in gpus {
-            log.record_event(|sequence| {
-                tracing::info!(target: TRAINING_TARGET, event = "gpu_selected", sequence, gpu_index = gpu.device.index,
-                    gpu_uuid = %gpu.device.uuid, free_memory_bytes = gpu.metrics.free_memory_bytes,
-                    utilization_percent = gpu.metrics.utilization_percent, "selected training GPU");
-            })?;
-        }
+        log.record_selected(gpus)?;
         log.producer.flush()?;
         Ok(log)
     }
@@ -435,6 +429,28 @@ impl TrainingLog {
         self.producer.flush()
     }
 
+    pub(crate) fn record_selected(&self, gpus: &[GpuSnapshot]) -> Result<(), LogFailure> {
+        for gpu in gpus {
+            self.record_event(|sequence| {
+                tracing::info!(target: TRAINING_TARGET, event = "gpu_selected", sequence, gpu_index = gpu.device.index,
+                    gpu_uuid = %gpu.device.uuid, free_memory_bytes = gpu.metrics.free_memory_bytes,
+                    utilization_percent = gpu.metrics.utilization_percent, "selected training GPU");
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_generation(
+        &self,
+        generation: &str,
+        number: u32,
+        pid: u32,
+    ) -> Result<(), LogFailure> {
+        self.record_event(|sequence| {
+            tracing::info!(target: TRAINING_TARGET, event = "warm_generation_started", sequence, generation, number, pid, "warm generation started");
+        })
+    }
+
     // Preparation has already synced an empty queue. Enqueue start before either
     // reader can publish output, without waiting for a second fsync after spawn.
     pub(crate) fn record_started(&self, pid: u32) -> Result<(), LogFailure> {
@@ -472,6 +488,7 @@ impl TrainingLog {
 enum TrainingPhase {
     New,
     Prepared,
+    Warming,
     Running,
     Finished,
 }
@@ -565,12 +582,19 @@ impl Backend {
         })?;
         training.phase = match (training.phase, metadata.event.as_str()) {
             (TrainingPhase::New, "run_prepared") => TrainingPhase::Prepared,
-            (TrainingPhase::Prepared, "gpu_selected") => TrainingPhase::Prepared,
-            (TrainingPhase::Prepared, "run_started") => TrainingPhase::Running,
-            (TrainingPhase::Running, "output") => TrainingPhase::Running,
-            (TrainingPhase::Prepared | TrainingPhase::Running, "run_finished") => {
-                TrainingPhase::Finished
+            (TrainingPhase::Prepared | TrainingPhase::Warming, "warm_generation_started") => {
+                TrainingPhase::Warming
             }
+            (TrainingPhase::Prepared | TrainingPhase::Warming, "gpu_selected") => training.phase,
+            (TrainingPhase::Warming, "output") => TrainingPhase::Warming,
+            (TrainingPhase::Prepared | TrainingPhase::Warming, "run_started") => {
+                TrainingPhase::Running
+            }
+            (TrainingPhase::Running, "output") => TrainingPhase::Running,
+            (
+                TrainingPhase::Prepared | TrainingPhase::Warming | TrainingPhase::Running,
+                "run_finished",
+            ) => TrainingPhase::Finished,
             _ => {
                 return Err(LogFailure::new(
                     "write training log",

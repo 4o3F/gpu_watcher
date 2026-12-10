@@ -44,7 +44,7 @@ pub struct WarmConfig {
 /// device memory that does not go through PyTorch's caching allocator.
 const DEFAULT_WARM_HEADROOM_MIB: u64 = 1024;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GpuConfig {
     pub count: NonZeroU32,
     pub min_free_memory_bytes: u64,

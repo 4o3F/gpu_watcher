@@ -6,7 +6,7 @@ use gpu_watcher::{
     logging::{Logging, stderr_fallback},
     notifications::Notifications,
     outcome::{CancelSignal, RunOutcome},
-    process::run_training,
+    process::{run_training, run_warm_training},
     wait::{WaitResult, wait_for_gpus},
 };
 use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
@@ -166,10 +166,6 @@ async fn monitor(
             return RunOutcome::ToolError;
         }
     };
-    tracing::info!(
-        event = "watcher_started",
-        "configuration validated; waiting for training GPUs"
-    );
     let cancelled = async {
         tokio::select! {
             biased;
@@ -178,6 +174,29 @@ async fn monitor(
         }
     };
     tokio::pin!(cancelled);
+    if let Some(warm) = &config.warm {
+        tracing::info!(
+            event = "watcher_started",
+            "configuration validated; starting warm-mode training workers"
+        );
+        return run_warm_training(
+            &command,
+            warm,
+            config.gpu,
+            &config.watch,
+            &cwd,
+            &config.process,
+            logging.handle(),
+            cancelled.as_mut(),
+            notifications,
+            NvmlSource::new,
+        )
+        .await;
+    }
+    tracing::info!(
+        event = "watcher_started",
+        "configuration validated; waiting for training GPUs"
+    );
     let mut previous: Option<PollStatus> = None;
     let required = config.gpu.count.get();
     let waiting = wait_for_gpus(

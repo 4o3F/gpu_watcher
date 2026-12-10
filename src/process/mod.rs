@@ -9,30 +9,34 @@ use std::{
     io,
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
 use tokio::{
     process::{Child, Command},
+    sync::mpsc,
     task::JoinSet,
     time::{Instant, MissedTickBehavior},
 };
+use tracing::Instrument;
 
 use crate::{
-    config::ProcessConfig,
-    gpu::GpuSnapshot,
+    config::{GpuConfig, ProcessConfig, WarmConfig, WatchConfig},
+    gpu::{GpuError, GpuSnapshot, GpuSource},
     logging::{LogFailure, LoggingHandle, OutputStream, TrainingLog, stderr_fallback},
     notifications::Notifications,
     outcome::{CancelSignal, RunOutcome},
+    warm::{self, Coordinator},
 };
 
 const REAP_INTERVAL: Duration = Duration::from_millis(50);
+const WARM_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 struct OwnedChild {
     child: Child,
     pid: libc::pid_t,
     armed: bool,
-    _scope: linux::ChildScope,
 }
 
 impl Drop for OwnedChild {
@@ -49,11 +53,22 @@ impl Drop for OwnedChild {
 }
 
 struct Stop {
-    outcome: RunOutcome,
+    reason: StopReason,
     signal: libc::c_int,
     deadline: Instant,
     forced: bool,
     signalled: HashSet<libc::pid_t>,
+}
+
+enum StopReason {
+    Outcome(RunOutcome),
+    Regenerate,
+}
+
+struct Supervised {
+    outcome: RunOutcome,
+    regenerate: bool,
+    granted_at: Option<Instant>,
 }
 
 fn signal_number(signal: CancelSignal) -> libc::c_int {
@@ -66,13 +81,16 @@ fn signal_number(signal: CancelSignal) -> libc::c_int {
 fn begin_stop(
     child: &OwnedChild,
     stop: &mut Option<Stop>,
-    outcome: RunOutcome,
+    reason: StopReason,
     signal: libc::c_int,
     grace: Duration,
 ) -> io::Result<()> {
     if let Some(current) = stop {
-        if matches!(outcome, RunOutcome::ToolError) {
-            current.outcome = outcome;
+        if matches!(reason, StopReason::Outcome(RunOutcome::ToolError))
+            || matches!(current.reason, StopReason::Regenerate)
+                && matches!(reason, StopReason::Outcome(_))
+        {
+            current.reason = reason;
         }
         return Ok(());
     }
@@ -80,7 +98,7 @@ fn begin_stop(
         .checked_add(grace)
         .unwrap_or_else(Instant::now);
     *stop = Some(Stop {
-        outcome,
+        reason,
         signal,
         deadline,
         forced: false,
@@ -103,23 +121,19 @@ fn force_stop(child: &OwnedChild, stop: &mut Stop) -> io::Result<()> {
 
 fn command(
     args: &[OsString],
-    gpus: &[GpuSnapshot],
+    visible: &OsStr,
     cwd: &Path,
     python_unbuffered: Option<&OsStr>,
+    extra_env: &[(&str, OsString)],
 ) -> io::Result<Command> {
     let Some((program, args)) = args.split_first() else {
         return Err(io::Error::other("missing training command"));
     };
-    if program.is_empty() || gpus.is_empty() {
+    if program.is_empty() {
         return Err(io::Error::other(
             "training needs a command and selected GPUs",
         ));
     }
-    let visible = gpus
-        .iter()
-        .map(|gpu| gpu.device.uuid.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
     let mut command = Command::new(program);
     command
         .args(args)
@@ -129,6 +143,7 @@ fn command(
             "PYTHONUNBUFFERED",
             python_unbuffered.unwrap_or_else(|| OsStr::new("1")),
         )
+        .envs(extra_env.iter().map(|(key, value)| (*key, value)))
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -184,6 +199,158 @@ pub async fn run_training(
     outcome
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "warm launch needs configuration and an injectable GPU source"
+)]
+pub async fn run_warm_training<S, Init>(
+    args: &[OsString],
+    warm: &WarmConfig,
+    gpu: GpuConfig,
+    watch: &WatchConfig,
+    cwd: &Path,
+    settings: &ProcessConfig,
+    logging: LoggingHandle,
+    cancelled: impl Future<Output = CancelSignal>,
+    notifications: &mut Notifications,
+    source: Init,
+) -> RunOutcome
+where
+    S: GpuSource,
+    Init: Fn() -> Result<S, GpuError> + Clone + Send + Sync + 'static,
+{
+    tokio::pin!(cancelled);
+    let outcome = async {
+        tokio::select! {
+            biased;
+            error = logging.failed() => { notifications.fault("logging failed before training launch"); stderr_fallback(error); return RunOutcome::ToolError; }
+            signal = &mut cancelled => return RunOutcome::Cancelled(signal),
+            () = ready(()) => {}
+        }
+        notifications.phase("warming up");
+        let coordinator = match Coordinator::new(warm, gpu, watch, source) {
+            Ok(coordinator) => Arc::new(coordinator),
+            Err(error) => {
+                notifications.fault("cannot prepare warm-mode control channel");
+                report(&logging, error.to_string()).await;
+                return RunOutcome::ToolError;
+            }
+        };
+        let log = match logging
+            .prepare_training_async(Vec::new(), cwd.to_path_buf())
+            .await
+        {
+            Ok(log) => log,
+            Err(error) => {
+                notifications.fault("cannot prepare training log directory");
+                stderr_fallback(error);
+                return RunOutcome::ToolError;
+            }
+        };
+        let _scope = match linux::ChildScope::enter() {
+            Ok(scope) => scope,
+            Err(error) => {
+                notifications.fault("cannot establish training process ownership");
+                report(&logging, format!("cannot own training process tree: {error}")).await;
+                return finish(&log, &logging, RunOutcome::ToolError, Duration::ZERO, notifications).await;
+            }
+        };
+        let python_unbuffered = std::env::var_os("PYTHONUNBUFFERED");
+        let mut number = 1;
+        loop {
+            tokio::select! {
+                biased;
+                error = logging.failed() => { notifications.fault("logging failed before training launch"); stderr_fallback(error); return RunOutcome::ToolError; }
+                signal = &mut cancelled => return finish(&log, &logging, RunOutcome::Cancelled(signal), Duration::ZERO, notifications).await,
+                () = ready(()) => {}
+            }
+            let generation = uuid::Uuid::new_v4().simple().to_string();
+            let mut command = match command(
+                args,
+                OsStr::new(""),
+                cwd,
+                python_unbuffered.as_deref(),
+                &coordinator.environment(&generation),
+            ) {
+                Ok(command) => command,
+                Err(error) => {
+                    notifications.fault("cannot construct training command");
+                    report(&logging, error.to_string()).await;
+                    return finish(&log, &logging, RunOutcome::ToolError, Duration::ZERO, notifications).await;
+                }
+            };
+            let child = match command.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    notifications.fault("cannot start training command");
+                    report(&logging, format!("cannot start training: {error}")).await;
+                    return finish(&log, &logging, RunOutcome::ToolError, Duration::ZERO, notifications).await;
+                }
+            };
+            let pid = child.id().expect("new child has not been reaped");
+            let child = OwnedChild {
+                child,
+                pid: pid as libc::pid_t,
+                armed: true,
+            };
+            let recorded = log.record_generation(&generation, number, pid);
+            let event_generation = generation.clone();
+            let recorded = recorded.and(
+                logging
+                    .event(move || {
+                        tracing::info!(target: "gpu_watcher::process", event = "warm_generation_started",
+                            generation = %event_generation, number, pid, "warm generation {number} started");
+                    })
+                    .await,
+            );
+            let (tx, rx) = mpsc::channel(1);
+            let task = tokio::spawn(
+                coordinator
+                    .clone()
+                    .run_generation(generation, tx)
+                    .instrument(logging.span().clone()),
+            );
+            let supervised = monitor(
+                child,
+                settings,
+                &logging,
+                &log,
+                cancelled.as_mut(),
+                notifications,
+                Some(rx),
+                recorded,
+            )
+            .await;
+            task.abort();
+            let _ = task.await;
+            if !supervised.regenerate {
+                return finish(
+                    &log,
+                    &logging,
+                    supervised.outcome,
+                    supervised.granted_at.map_or(Duration::ZERO, |started| started.elapsed()),
+                    notifications,
+                )
+                .await;
+            }
+            tokio::select! {
+                biased;
+                error = logging.failed() => {
+                    notifications.fault("logging failed between warm generations");
+                    stderr_fallback(error);
+                    return finish(&log, &logging, RunOutcome::ToolError, Duration::ZERO, notifications).await;
+                }
+                signal = &mut cancelled => return finish(&log, &logging, RunOutcome::Cancelled(signal), Duration::ZERO, notifications).await,
+                () = tokio::time::sleep(coordinator.backoff()) => {}
+            }
+            number += 1;
+        }
+    }
+    .await;
+    notifications.complete(outcome);
+    outcome
+}
+
 async fn supervise(
     args: &[OsString],
     gpus: Vec<GpuSnapshot>,
@@ -201,7 +368,25 @@ async fn supervise(
         () = ready(()) => {}
     }
     let python_unbuffered = std::env::var_os("PYTHONUNBUFFERED");
-    let mut command = match command(args, &gpus, cwd, python_unbuffered.as_deref()) {
+    let visible = gpus
+        .iter()
+        .map(|gpu| gpu.device.uuid.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let constructed = if gpus.is_empty() && !args.is_empty() {
+        Err(io::Error::other(
+            "training needs a command and selected GPUs",
+        ))
+    } else {
+        command(
+            args,
+            OsStr::new(&visible),
+            cwd,
+            python_unbuffered.as_deref(),
+            &[],
+        )
+    };
+    let mut command = match constructed {
         Ok(command) => command,
         Err(error) => {
             notifications.fault("cannot construct training command");
@@ -233,7 +418,7 @@ async fn supervise(
         signal = &mut cancelled => return finish(&log, &logging, RunOutcome::Cancelled(signal), Duration::ZERO, notifications).await,
         () = ready(()) => {}
     }
-    let scope = match linux::ChildScope::enter() {
+    let _scope = match linux::ChildScope::enter() {
         Ok(scope) => scope,
         Err(error) => {
             notifications.fault("cannot establish training process ownership");
@@ -269,23 +454,61 @@ async fn supervise(
     };
     notifications.started();
     let pid = child.id().expect("new child has not been reaped") as libc::pid_t;
-    let mut child = OwnedChild {
+    let child = OwnedChild {
         child,
         pid,
         armed: true,
-        _scope: scope,
     };
     let started = Instant::now();
+    let recorded = log.record_started(pid as u32);
+    let supervised = monitor(
+        child,
+        settings,
+        &logging,
+        &log,
+        cancelled.as_mut(),
+        notifications,
+        None,
+        recorded,
+    )
+    .await;
+    finish(
+        &log,
+        &logging,
+        supervised.outcome,
+        started.elapsed(),
+        notifications,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares process supervision between default and warm launches"
+)]
+async fn monitor(
+    mut child: OwnedChild,
+    settings: &ProcessConfig,
+    logging: &LoggingHandle,
+    log: &TrainingLog,
+    cancelled: impl Future<Output = CancelSignal>,
+    notifications: &mut Notifications,
+    mut warm: Option<mpsc::Receiver<warm::ControlEvent>>,
+    recorded: Result<(), LogFailure>,
+) -> Supervised {
+    tokio::pin!(cancelled);
+    let pid = child.pid;
+    let mut granted_at = None;
     let mut diagnostic = None;
     let mut stop = None;
-    if let Err(error) = log.record_started(pid as u32) {
+    if let Err(error) = recorded {
         notifications.fault("cannot record training start in the log");
         stderr_fallback(&error);
         diagnostic = Some(error.to_string());
         if let Err(error) = begin_stop(
             &child,
             &mut stop,
-            RunOutcome::ToolError,
+            StopReason::Outcome(RunOutcome::ToolError),
             libc::SIGTERM,
             settings.termination_grace,
         ) {
@@ -313,7 +536,15 @@ async fn supervise(
     let mut processes_done = false;
     let mut logging_failed = false;
 
-    while !processes_done || !readers.is_empty() {
+    let mut exited_deadline = None;
+    loop {
+        let done = processes_done && readers.is_empty();
+        if done {
+            if warm.is_none() || granted_at.is_some() || stop.is_some() {
+                break;
+            }
+            exited_deadline.get_or_insert_with(|| Instant::now() + WARM_EXIT_WAIT);
+        }
         let deadline = stop
             .as_ref()
             .filter(|stop| !stop.forced)
@@ -325,11 +556,54 @@ async fn supervise(
                 logging_failed = true;
                 fault = Some(error.to_string());
             }
-            signal = &mut cancelled, if stop.is_none() => {
-                if let Err(error) = begin_stop(&child, &mut stop, RunOutcome::Cancelled(signal), signal_number(signal), settings.termination_grace) {
+            signal = &mut cancelled, if stop.as_ref().is_none_or(|stop| matches!(stop.reason, StopReason::Regenerate)) => {
+                if let Err(error) = begin_stop(&child, &mut stop, StopReason::Outcome(RunOutcome::Cancelled(signal)), signal_number(signal), settings.termination_grace) {
                     fault = Some(format!("cannot signal training group: {error}"));
                 }
             }
+            event = async { warm.as_mut().expect("warm receiver is present").recv().await }, if warm.is_some() && stop.is_none() && granted_at.is_none() => {
+                match event {
+                    Some(warm::ControlEvent::Granted { gpus }) => {
+                        let recorded = log.record_selected(&gpus).and_then(|()| log.record_started(pid as u32));
+                        if let Err(error) = recorded {
+                            notifications.fault("cannot record training start in the log");
+                            fault = Some(error.to_string());
+                        } else {
+                            notifications.selected(&gpus);
+                            notifications.started();
+                            if let Err(error) = logging.event(|| tracing::info!(target: "gpu_watcher::process", event = "warm_granted", "warm workers granted; training started")).await {
+                                fault = Some(error.to_string());
+                            }
+                            granted_at = Some(Instant::now());
+                        }
+                    }
+                    Some(warm::ControlEvent::Retry { reason }) => {
+                        if let Err(error) = logging.event(move || tracing::warn!(target: "gpu_watcher::process", event = "warm_regenerate", reason = %reason, "{reason}")).await {
+                            fault = Some(error.to_string());
+                        }
+                        if let Err(error) = begin_stop(&child, &mut stop, StopReason::Regenerate, libc::SIGTERM, settings.termination_grace) {
+                            fault = Some(format!("cannot signal training group: {error}"));
+                        }
+                    }
+                    Some(warm::ControlEvent::Stop { outcome, notice, detail }) => {
+                        if let Some(notice) = notice {
+                            notifications.fault(notice);
+                            diagnostic = Some(detail);
+                        } else if let Err(error) = logging.event(move || tracing::warn!(target: "gpu_watcher::process", event = "warm_stopped", "{detail}")).await {
+                            fault = Some(error.to_string());
+                        }
+                        if let Err(error) = begin_stop(&child, &mut stop, StopReason::Outcome(outcome), libc::SIGTERM, settings.termination_grace) {
+                            fault = Some(format!("cannot signal training group: {error}"));
+                        }
+                    }
+                    None if done => break,
+                    None => {
+                        notifications.fault("warm-mode coordinator stopped unexpectedly");
+                        fault = Some("warm-mode coordinator stopped unexpectedly".into());
+                    }
+                }
+            }
+            () = deadline_at(exited_deadline) => break,
             () = deadline_at(deadline) => {
                 if let Some(stop) = &mut stop
                     && let Err(error) = force_stop(&child, stop) { fault = Some(format!("cannot kill training group: {error}")); }
@@ -386,7 +660,7 @@ async fn supervise(
             if let Err(error) = begin_stop(
                 &child,
                 &mut stop,
-                RunOutcome::ToolError,
+                StopReason::Outcome(RunOutcome::ToolError),
                 libc::SIGTERM,
                 settings.termination_grace,
             ) {
@@ -397,8 +671,23 @@ async fn supervise(
 
     // All signaling is over. Only now reap the group leader and permit PID reuse.
     child.armed = false;
+    let mut regenerate = false;
     let outcome = match child.child.wait().await {
-        Ok(status) => stop.map_or(RunOutcome::Training(status), |stop| stop.outcome),
+        Ok(status) => match stop.map(|stop| stop.reason) {
+            Some(StopReason::Outcome(outcome)) => outcome,
+            Some(StopReason::Regenerate) => {
+                regenerate = true;
+                RunOutcome::Training(status)
+            }
+            None if warm.is_some() && granted_at.is_none() => {
+                notifications.fault("training command exited during warm-up");
+                diagnostic = Some(format!(
+                    "training command exited during warm-up before GPUs were granted ({status})"
+                ));
+                RunOutcome::ToolError
+            }
+            None => RunOutcome::Training(status),
+        },
         Err(error) => {
             notifications.fault("cannot reap training process");
             diagnostic.get_or_insert_with(|| format!("cannot reap training: {error}"));
@@ -407,9 +696,13 @@ async fn supervise(
     };
     drop(child);
     if let Some(message) = diagnostic {
-        report(&logging, message).await;
+        report(logging, message).await;
     }
-    finish(&log, &logging, outcome, started.elapsed(), notifications).await
+    Supervised {
+        outcome,
+        regenerate,
+        granted_at,
+    }
 }
 
 fn collect_children(root: libc::pid_t) -> io::Result<(Vec<libc::pid_t>, bool)> {
@@ -432,25 +725,11 @@ fn collect_children(root: libc::pid_t) -> io::Result<(Vec<libc::pid_t>, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{GpuIdentity, GpuMetrics};
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn launch_configuration_preserves_args_cwd_and_explicit_python_settings() {
-        let gpus = vec![3, 1]
-            .into_iter()
-            .map(|index| GpuSnapshot {
-                device: GpuIdentity {
-                    index,
-                    uuid: format!("GPU-{index}"),
-                },
-                metrics: GpuMetrics {
-                    free_memory_bytes: 1,
-                    total_memory_bytes: 1,
-                    utilization_percent: 0,
-                },
-            })
-            .collect::<Vec<_>>();
+        let visible = OsStr::new("GPU-3,GPU-1");
         let args = vec![
             OsString::from("python3"),
             OsString::from(""),
@@ -458,7 +737,7 @@ mod tests {
             OsString::from_vec(vec![0xff]),
         ];
         for value in [None, Some(OsStr::new("0")), Some(OsStr::new(""))] {
-            let command = command(&args, &gpus, Path::new("/work"), value).unwrap();
+            let command = command(&args, visible, Path::new("/work"), value, &[]).unwrap();
             assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), args[1..]);
             assert_eq!(command.as_std().get_current_dir(), Some(Path::new("/work")));
             let env = command
@@ -475,7 +754,7 @@ mod tests {
             );
             assert_eq!(env.len(), 2);
         }
-        assert!(command(&[], &gpus, Path::new("/work"), None).is_err());
-        assert!(command(&args, &[], Path::new("/work"), None).is_err());
+        assert!(command(&[], visible, Path::new("/work"), None, &[]).is_err());
+        assert!(command(&[OsString::new()], visible, Path::new("/work"), None, &[]).is_err());
     }
 }
