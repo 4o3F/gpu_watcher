@@ -26,11 +26,11 @@ cargo build --release --locked
 
 ## GitHub Actions 二进制构建
 
-[Build Linux binary](../.github/workflows/build.yml) 在 Ubuntu 24.04 运行器的 Ubuntu 22.04 容器内使用 Rust stable，执行 `cargo +stable build --release --locked`，通过 `scripts/check-glibc.sh` 检查 ELF 中所需 glibc 版本不超过 `2.35`，并在该容器内检查 `--help` / `--version` 后上传 `gpu-watcher-x86_64-unknown-linux-gnu` artifact，保留 14 天。触发方式为 push、pull request 和手动运行。
+[Build Linux binary](../.github/workflows/build.yml) 在 Ubuntu 24.04 运行器上使用 Rust stable，安装 `x86_64-unknown-linux-gnu` 目标、固定版本的 Zig 0.13.0 和 cargo-zigbuild 0.20.1，执行 `cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.17`。产物路径为 `target/x86_64-unknown-linux-gnu/release/gpu-watcher`，上传后的 artifact 名称为 `gpu-watcher-x86_64-unknown-linux-gnu`，保留 14 天。触发方式为 push、pull request 和手动运行。
 
-该工作流负责原生 release 构建，普通测试仍使用上面的本地检查入口。旧工作流曾在 Ubuntu 24.04 上构建和上传成功，但其产物引用 `GLIBC_2.38`/`GLIBC_2.39`，实际不能在 Ubuntu 22.04 启动；仅在构建宿主机检查入口不足以证明旧系统兼容。新增 ABI 检查将拒绝这种产物。本次使用经官方 SHA256 校验的 Ubuntu Base 22.04.5，在本地隔离的 Ubuntu 22.04 用户态中完成原生编译：glibc 2.35、GCC 11.4、Rust/Cargo 1.98.1。旧产物在该环境复现 GLIBC_2.38/2.39 缺失；新产物最高需求为 GLIBC_2.34，ABI 检查、`--help`、`--version` 和动态依赖解析均通过。actionlint、ShellCheck 及文档链接检查通过。此验证只涉及编译与启动，不访问 GPU 或发送 Bark。
+工作流先执行 `bash scripts/check-glibc.sh target/x86_64-unknown-linux-gnu/release/gpu-watcher 2.17`，检查 ELF 中所需 glibc 版本不超过 `2.17`，再在运行器上执行 `--version` / `--help`。随后将产物目录只读挂载到 Ubuntu 18.04 容器（glibc 2.27），执行相同的启动检查，并运行 `ldd`；动态依赖包含 `not found` 时检查失败。普通测试仍使用上面的本地检查入口。该工作流只验证构建与启动，不访问 GPU 或发送 Bark。
 
-新 binary 位于本地 `target/ubuntu-22.04/gpu-watcher`，同目录提供 `SHA256SUMS`。本次隔离构建与验证日志分别为 `/tmp/gpu-watcher-jammy-check/build.log`、`/tmp/gpu-watcher-jammy-check/verification.log`；Ubuntu 22.04 容器修复的 GitHub 端执行仍需提交推送后确认。
+旧版 Ubuntu 24.04 原生构建产物引用 `GLIBC_2.38`/`GLIBC_2.39`，曾在 Ubuntu 22.04 复现启动失败。此前的 Ubuntu 22.04 容器构建产物最高需求为 `GLIBC_2.34`，已通过该用户态内的启动和动态依赖检查。当前改用 cargo-zigbuild 将兼容基线降至 `2.17`；新工作流的 GitHub 端构建与 Ubuntu 18.04 容器检查结果需在运行后确认。
 
 ## GPU 集成检查
 

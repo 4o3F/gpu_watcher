@@ -17,23 +17,14 @@ env:
 
 jobs:
   build:
-    name: Linux x86_64 (Ubuntu 22.04 / glibc 2.35)
+    name: Linux x86_64 (glibc 2.17)
     runs-on: ubuntu-24.04
-    # Build against the deployment libc, independently of the hosted runner OS.
-    container: ubuntu:22.04
     timeout-minutes: 20
     defaults:
       run:
         shell: bash
 
     steps:
-      - name: Install build dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update
-          apt-get install --yes --no-install-recommends build-essential binutils ca-certificates curl git
-
       - name: Check out source
         uses: actions/checkout@v7
         with:
@@ -44,22 +35,41 @@ jobs:
           curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
             https://sh.rustup.rs --output "$RUNNER_TEMP/rustup-init.sh"
           sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain stable
+          "$HOME/.cargo/bin/rustup" target add --toolchain stable x86_64-unknown-linux-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Build release binary
-        run: cargo +stable build --release --locked
-
-      - name: Check Ubuntu 22.04 compatibility
+      - name: Install Zig and cargo-zigbuild
         run: |
-          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
-          bash scripts/check-glibc.sh target/release/gpu-watcher
-          ./target/release/gpu-watcher --version
-          ./target/release/gpu-watcher --help
+          python3 -m pip install --target "$RUNNER_TEMP/zig" ziglang==0.13.0
+          echo "$RUNNER_TEMP/zig/ziglang" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --locked --version 0.20.1
+
+      - name: Build release binary
+        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.17
+
+      - name: Check glibc 2.17 requirements and runner startup
+        run: |
+          bash scripts/check-glibc.sh target/x86_64-unknown-linux-gnu/release/gpu-watcher 2.17
+          ./target/x86_64-unknown-linux-gnu/release/gpu-watcher --version
+          ./target/x86_64-unknown-linux-gnu/release/gpu-watcher --help
+
+      - name: Check Ubuntu 18.04 startup and dynamic dependencies
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-gnu/release:/w:ro" \
+            ubuntu:18.04 bash -euo pipefail -c '
+              /w/gpu-watcher --version
+              /w/gpu-watcher --help
+              dependencies=$(ldd /w/gpu-watcher)
+              printf "%s\n" "$dependencies"
+              if grep -Fq "not found" <<< "$dependencies"; then
+                exit 1
+              fi
+            '
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
           name: gpu-watcher-x86_64-unknown-linux-gnu
-          path: target/release/gpu-watcher
+          path: target/x86_64-unknown-linux-gnu/release/gpu-watcher
           if-no-files-found: error
           retention-days: 14
